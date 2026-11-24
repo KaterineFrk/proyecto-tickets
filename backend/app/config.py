@@ -1,7 +1,7 @@
 from functools import lru_cache
 from pathlib import Path
 
-from pydantic import SecretStr
+from pydantic import Field, SecretStr
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 # .env de la raíz del repo (para correr el backend fuera de Docker).
@@ -21,6 +21,18 @@ class Settings(BaseSettings):
     db_name: str
     db_user: str
     db_password: SecretStr  # no se imprime en logs ni en repr()
+
+    # Sesiones: expiración absoluta, sin límite de inactividad.
+    session_ttl_hours: int = Field(default=8, gt=0, le=24 * 30)
+
+    # CORS: único origen permitido (frontend de Vite en desarrollo).
+    frontend_origin: str = "http://localhost:5173"
+
+    # Límite de intentos fallidos de login (en memoria, ventana deslizante).
+    login_max_failures_per_email_ip: int = Field(default=5, gt=0)
+    login_max_failures_per_ip: int = Field(default=20, gt=0)
+    login_window_seconds: int = Field(default=900, gt=0)
+    login_limiter_max_entries: int = Field(default=10_000, gt=0)
 
 
 @lru_cache

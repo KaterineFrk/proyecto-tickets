@@ -1,0 +1,5 @@
+# Dependencias solo de desarrollo y pruebas (etapa "test" del Dockerfile).
+# La imagen de la API (etapa "runtime") no las instala.
+-r requirements.txt
+pytest==8.3.5
+httpx==0.28.1

@@ -20,7 +20,9 @@ services:
       start_period: 30s
 
   api:
-    build: ./backend
+    build:
+      context: ./backend
+      target: runtime  # sin pytest ni httpx
     container_name: mesa_api
     restart: unless-stopped
     env_file: .env
@@ -31,6 +33,26 @@ services:
       DB_PORT: 3306
     ports:
       - "8000:8000"
+    depends_on:
+      db:
+        condition: service_healthy
+
+  # Pruebas: solo se crea con `docker compose run --rm --build tests`.
+  # Usa una base aparte (<DB_NAME>_test) y recibe ÚNICAMENTE las variables necesarias,
+  # no el .env completo. DB_ROOT_PASSWORD se usa solo para crear la base _test y dar
+  # permisos al usuario de la app.
+  tests:
+    build:
+      context: ./backend
+      target: test
+    profiles: ["test"]
+    environment:
+      DB_HOST: db
+      DB_PORT: 3306
+      DB_NAME: ${DB_NAME}_test
+      DB_USER: ${DB_USER}
+      DB_PASSWORD: ${DB_PASSWORD}
+      DB_ROOT_PASSWORD: ${DB_ROOT_PASSWORD}
     depends_on:
       db:
         condition: service_healthy

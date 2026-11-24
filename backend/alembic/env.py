@@ -12,7 +12,9 @@ from app.models import Base
 
 config = context.config
 
-if config.config_file_name is not None:
+# Las pruebas pasan configure_logger=False para que Alembic no reconfigure (ni desactive)
+# los loggers de la aplicación en cada recreación del esquema.
+if config.config_file_name is not None and config.attributes.get("configure_logger", True):
     fileConfig(config.config_file_name)
 
 target_metadata = Base.metadata

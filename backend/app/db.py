@@ -22,6 +22,8 @@ engine = create_engine(
     DATABASE_URL,
     pool_pre_ping=True,  # descarta conexiones muertas antes de usarlas
     pool_recycle=3600,  # renueva conexiones antes del wait_timeout de MariaDB
+    # Cada conexión trabaja en UTC (docs/modelo-datos.md §1, decisión 5).
+    connect_args={"init_command": "SET time_zone = '+00:00'"},
 )
 
 SessionLocal = sessionmaker(bind=engine, autoflush=False, expire_on_commit=False)

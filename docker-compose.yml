@@ -19,5 +19,21 @@ services:
       retries: 5
       start_period: 30s
 
+  api:
+    build: ./backend
+    container_name: mesa_api
+    restart: unless-stopped
+    env_file: .env
+    environment:
+      # Dentro de la red de Docker la base se llama "db" y escucha en 3306.
+      # Esto tiene prioridad sobre DB_HOST/DB_PORT del .env.
+      DB_HOST: db
+      DB_PORT: 3306
+    ports:
+      - "8000:8000"
+    depends_on:
+      db:
+        condition: service_healthy
+
 volumes:
   db_data:

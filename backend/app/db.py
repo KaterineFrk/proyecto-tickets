@@ -14,9 +14,9 @@ DATABASE_URL = URL.create(
     password=settings.db_password.get_secret_value(),
     host=settings.db_host,
     port=settings.db_port,
-    database=settings.db_name,
+    database=settings.db_name, 
     query={"charset": "utf8mb4"},
-)
+) 
 
 engine = create_engine(
     DATABASE_URL,

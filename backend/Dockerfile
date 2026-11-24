@@ -6,9 +6,10 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 
 WORKDIR /app
 
-# Dependencias primero: esta capa se cachea mientras requirements.txt no cambie
-COPY requirements.txt .
-RUN pip install --no-cache-dir -r requirements.txt
+# Dependencias primero: esta capa se cachea mientras requirements.txt y constraints.txt
+# no cambien. constraints.txt fija también las dependencias transitivas.
+COPY requirements.txt constraints.txt ./
+RUN pip install --no-cache-dir -r requirements.txt -c constraints.txt
 
 COPY alembic.ini .
 COPY alembic ./alembic

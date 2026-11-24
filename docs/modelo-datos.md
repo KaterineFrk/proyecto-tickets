@@ -33,6 +33,7 @@ Este documento describe el esquema relacional del proyecto. Explica qué guarda 
 | Textos de negocio | Se guardan ya normalizados por la aplicación: espacios extremos recortados y la referencia vacía convertida en `NULL`. La base solo exige longitud mínima y máxima. |
 | Borrado | Todas las llaves foráneas usan `ON DELETE RESTRICT ON UPDATE RESTRICT`, porque el alcance no incluye eliminar nada. |
 | Aislamiento | Todas las tablas con datos del negocio llevan `org_id`. Las tablas referidas por llaves foráneas compuestas declaran `UNIQUE (org_id, id)`. |
+| Índices de las FK | MariaDB exige un índice cuyas primeras columnas sean las de cada llave foránea; si no existe, lo crea por su cuenta con otro nombre. Para que el esquema sea explícito y coincida con los modelos, cada FK compuesta que no está cubierta por otro índice tiene un índice `ix_*` declarado (seis en total, marcados como «índice de FK» en cada tabla). La migración crea las FK al final, después de los índices. |
 
 **Llaves foráneas compuestas con columnas nulas.** MariaDB solo verifica una llave foránea compuesta cuando todas sus columnas tienen valor (semántica `MATCH SIMPLE`). Por eso `tickets.assignee_id` puede ser `NULL` en `PENDIENTE`. Cuando tiene valor, el par `(org_id, assignee_id)` tiene que existir en `users`.
 
@@ -116,7 +117,7 @@ Credenciales de la API para aplicaciones externas. Cada una está asociada a una
 | org_id | BIGINT UNSIGNED | No | |
 | client_company_id | BIGINT UNSIGNED | No | |
 | name | VARCHAR(100) | No | Nombre descriptivo |
-| key_prefix | VARCHAR(16) `ascii_bin` | No | Parte no secreta; sirve para identificar la credencial en logs |
+| key_prefix | VARCHAR(16) `ascii_bin` | No | Parte no secreta: 12 caracteres hexadecimales; sirve para identificar la credencial en logs |
 | secret_hash | CHAR(64) `ascii_bin` | No | SHA-256 del secreto |
 | is_active | BOOLEAN | No | |
 | created_at | DATETIME(6) | No | |
@@ -125,8 +126,15 @@ Credenciales de la API para aplicaciones externas. Cada una está asociada a una
 - `UNIQUE (key_prefix)`, `UNIQUE (secret_hash)`
 - `UNIQUE (org_id, id)`
 - `UNIQUE (org_id, id, client_company_id)`: destino de la FK de tres columnas desde `tickets`.
+- `INDEX ix_integration_credentials_company (org_id, client_company_id)`: índice de FK.
 
-El secreto se muestra una sola vez, cuando se genera. El consumidor lo envía como `Authorization: Bearer <prefijo>_<secreto>`. El servidor busca la credencial por `key_prefix` y compara el SHA-256 en tiempo constante.
+**Formato de la credencial:** `<prefijo>_<secreto>`.
+
+- `prefijo`: 12 caracteres hexadecimales (`secrets.token_hex(6)`). Se guarda tal cual en `key_prefix`.
+- `secreto`: `secrets.token_urlsafe(32)`. **El hash SHA-256 se calcula solo sobre el secreto**, no sobre el valor completo, y es lo único que se guarda (`secret_hash`).
+- El prefijo no contiene `_`, así que el valor se separa sin ambigüedad en el **primer** `_`, aunque el secreto también contenga `_`.
+
+El valor completo se muestra una sola vez, cuando se genera. El consumidor lo envía como `Authorization: Bearer <prefijo>_<secreto>`. El servidor lo separa, busca la credencial por `key_prefix` y compara el SHA-256 del secreto con `secret_hash` en tiempo constante.
 
 ### 2.6 `telegram_destinations`
 
@@ -158,6 +166,7 @@ Vínculo entre una cuenta de Telegram y un usuario.
 - FK `(org_id, user_id)` → `users(org_id, id)`
 - `UNIQUE (tg_user_id)`: una cuenta de Telegram corresponde a un solo usuario.
 - `UNIQUE (user_id)`: un usuario tiene como máximo un vínculo.
+- `INDEX ix_telegram_links_org_user (org_id, user_id)`: índice de FK.
 
 Pertenecer al grupo o tener cierto nombre de usuario en Telegram no da ningún permiso. Solo cuenta este vínculo.
 
@@ -261,8 +270,11 @@ CHECK (
 
 -- Telegram: SINCRONIZADO significa que el mensaje refleja el estado actual
 CHECK (tg_synced_version IS NULL OR tg_synced_version <= state_version)
-CHECK (tg_sync_status <> 'SINCRONIZADO' OR tg_synced_version = state_version)
+CHECK (tg_sync_status <> 'SINCRONIZADO'
+       OR (tg_synced_version IS NOT NULL AND tg_synced_version = state_version))
 ```
+
+**Por qué el `IS NOT NULL` explícito.** En SQL, `x = NULL` no da falso, da `NULL` (desconocido), y un CHECK solo rechaza la fila cuando la expresión es falsa. Sin esa condición, un ticket `SINCRONIZADO` con `tg_synced_version` en `NULL` pasaría el CHECK. Con ella, la expresión queda en falso y la base lo rechaza.
 
 **Índices:**
 
@@ -297,7 +309,9 @@ Historial de solo inserción: creación, toma, notas y resolución, cada uno con
 - FK `(org_id, actor_credential_id)` → `integration_credentials(org_id, id)`
 - `once_key VARCHAR(16) AS (CASE WHEN event_type <> 'NOTA' THEN event_type END) PERSISTENT`
 - `UNIQUE (ticket_id, once_key)`: como mucho una `CREACION`, una `TOMA` y una `RESOLUCION` por ticket. Las notas tienen `once_key = NULL`, así que pueden repetirse.
-- `INDEX (org_id, ticket_id, created_at, id)`: historial en orden cronológico.
+- `INDEX ix_ticket_events_history (org_id, ticket_id, created_at, id)`: historial en orden cronológico; también sirve a la FK del ticket.
+- `INDEX ix_ticket_events_actor_user (org_id, actor_user_id)`: índice de FK.
+- `INDEX ix_ticket_events_actor_credential (org_id, actor_credential_id)`: índice de FK.
 
 ```sql
 CHECK (event_type IN ('CREACION', 'TOMA', 'NOTA', 'RESOLUCION'))
@@ -330,6 +344,8 @@ Deduplicación de creaciones por API. No expira y sobrevive a reinicios.
 - FK `(org_id, ticket_id)` → `tickets(org_id, id)`
 - `UNIQUE (credential_id, request_key)`: credenciales distintas pueden repetir el mismo identificador sin interferir.
 - `UNIQUE (ticket_id)`
+- `INDEX ix_idempotency_keys_credential (org_id, credential_id)`: índice de FK.
+- `INDEX ix_idempotency_keys_ticket (org_id, ticket_id)`: índice de FK.
 - `CHECK (request_key REGEXP '^[A-Za-z0-9._:-]{1,100}$')`. La aplicación valida el mismo formato y responde `422` si no se cumple.
 
 **Payload normalizado:** JSON canónico (claves ordenadas, UTF-8, sin espacios) con `title`, `description`, `priority` y `external_reference`, después de recortar espacios y convertir la referencia vacía en `null`. La empresa cliente no forma parte del payload, porque la determina la credencial.

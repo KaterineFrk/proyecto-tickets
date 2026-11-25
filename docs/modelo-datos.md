@@ -281,7 +281,7 @@ CHECK (tg_sync_status <> 'SINCRONIZADO'
 | Índice | Uso |
 | --- | --- |
 | `(org_id, status, priority_rank, created_at, id)` | Listado por estado y orden de Pendientes: prioridad → antigüedad → id ascendente |
-| `(org_id, assignee_id, status)` | «Mis solicitudes» (`EN_ATENCION` del agente); también sirve a la FK del responsable |
+| `(org_id, assignee_id, status, priority_rank, created_at, id)` | «Mis solicitudes» (`EN_ATENCION` del agente) en el mismo orden que la cola, sin filesort (revisión `0003`); también sirve a la FK del responsable |
 | `(org_id, created_by_credential_id, client_company_id)` | FK de la credencial y listado «solo las creadas con mi credencial» |
 | `(org_id, client_company_id)` | FK de la empresa cliente |
 | `(org_id, created_by_user_id)` | FK del creador humano |
@@ -465,7 +465,7 @@ erDiagram
 | **HU-01** Entrar con la identidad correcta | `users`, `sessions`, `organizations` | `UNIQUE (email)` global; `password_hash` Argon2; `token_hash` SHA-256 único. Una sesión es válida si `revoked_at IS NULL`, `expires_at > ahora` y `users.is_active = 1`, comprobado en cada petición. El logout fija `revoked_at`. Nombre, rol y organización salen de `users` + `organizations`. |
 | **HU-02** Registrar desde el panel | `tickets`, `ticket_events`, `client_companies` | La FK `(org_id, client_company_id)` impide usar un cliente de otro proveedor; la app responde `404` antes de insertar. CHECK de coherencia: un ticket nace `PENDIENTE` sin responsable. CHECK de origen `USUARIO` con `created_by_user_id`. Ticket y evento `CREACION` se guardan en una sola transacción, sin registros parciales. Que solo el ADMIN cree lo valida la app. |
 | **HU-03** Recibir desde otra aplicación | `integration_credentials`, `idempotency_keys`, `tickets`, `ticket_events` | Solo `secret_hash` persistido. La FK de tres columnas obliga a que la empresa del ticket sea la de la credencial. `UNIQUE (credential_id, request_key)` + `payload_hash` + `ticket_id`, en la misma transacción que el ticket. El listado filtra por `created_by_credential_id` (índice dedicado); lo demás responde `404`. |
-| **HU-04** Entender el trabajo del equipo | `tickets`, `client_companies`, `users`, `ticket_events` | Índice `(org_id, status, priority_rank, created_at, id)` para Pendientes con desempate por id; `(org_id, assignee_id, status)` para «Mis solicitudes», que no se limita a un cliente. Todo listado filtra por `org_id` de la sesión. El historial se lee por `(org_id, ticket_id, created_at, id)`. |
+| **HU-04** Entender el trabajo del equipo | `tickets`, `client_companies`, `users`, `ticket_events` | Índice `(org_id, status, priority_rank, created_at, id)` para Pendientes con desempate por id; `(org_id, assignee_id, status, priority_rank, created_at, id)` para «Mis solicitudes», que no se limita a un cliente. Todo listado filtra por `org_id` de la sesión. El historial se lee por `(org_id, ticket_id, created_at, id)`. |
 | **HU-05** Avisar por Telegram sin detener el trabajo | `telegram_destinations`, `tickets` (columnas `tg_*`) | Un destino por organización (`UNIQUE (org_id)`), con `chat_id` único e `is_simulated`. El ticket se confirma antes de enviar; `tg_sync_status`, `tg_last_error`, `tg_chat_id`/`tg_message_id` y las versiones persisten lo necesario para reintentar después de reiniciar. Reclamo con vencimiento para el reintento manual (sección 5.4). |
 | **HU-06** Asumir una solicitud una sola vez | `tickets`, `ticket_events`, `telegram_links`, `telegram_destinations`, `users` | `UPDATE` condicional `WHERE status = 'PENDIENTE'` + evento `TOMA` en la misma transacción. `UNIQUE (ticket_id, once_key)` impide un segundo evento de toma. FK `(org_id, assignee_id)`. Desde Telegram se valida: `chat_id` → destino → organización; `tg_user_id` → vínculo → usuario activo, `AGENTE` y de la misma organización; y el ticket de esa organización. |
 | **HU-07** Registrar avance y resolución | `tickets`, `ticket_events` | Las notas son eventos `NOTA` con `body` obligatorio (CHECK). La app las inserta solo si el ticket está `EN_ATENCION` y el usuario es el responsable, bloqueando la fila con `SELECT … FOR UPDATE`. La resolución es un `UPDATE` condicional `WHERE status = 'EN_ATENCION' AND assignee_id = :yo`; el CHECK exige comentario y fecha. `UNIQUE (ticket_id, once_key)` impide una segunda resolución. Los triggers impiden editar o borrar el historial. |
@@ -594,6 +594,7 @@ Si el estado cambió durante el envío, por ejemplo porque alguien tomó el tick
 | --- | --- |
 | `0001_esquema_inicial` | Las diez tablas, con llaves, índices, CHECK y la columna generada `once_key`. |
 | `0002_ticket_events_inmutable` | Triggers de solo inserción en `ticket_events`. Va aparte para poder revisarla y revertirla por separado. |
+| `0003_indice_mis_solicitudes` | Reemplaza `ix_tickets_assignee (org_id, assignee_id, status)` por `(org_id, assignee_id, status, priority_rank, created_at, id)` en un solo `ALTER TABLE` (MariaDB no deja borrar el índice de una FK sin reemplazo en la misma sentencia). Con downgrade. |
 
 Triggers de la revisión `0002`:
 

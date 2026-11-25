@@ -84,7 +84,11 @@ class Ticket(Base):
         UniqueConstraint("org_id", "id", name="uq_tickets_org_id"),
         # --- Índices ---
         Index("ix_tickets_queue", "org_id", "status", "priority_rank", "created_at", "id"),
-        Index("ix_tickets_assignee", "org_id", "assignee_id", "status"),
+        # «Mis solicitudes» ordenada como la cola, sin filesort (revisión 0003).
+        Index(
+            "ix_tickets_assignee",
+            "org_id", "assignee_id", "status", "priority_rank", "created_at", "id",
+        ),
         Index(
             "ix_tickets_credential", "org_id", "created_by_credential_id", "client_company_id"
         ),

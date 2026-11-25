@@ -34,6 +34,16 @@ class Settings(BaseSettings):
     login_window_seconds: int = Field(default=900, gt=0)
     login_limiter_max_entries: int = Field(default=10_000, gt=0)
 
+    # Límite de peticiones por credencial de integración (en memoria, ventana deslizante).
+    integration_rate_limit_requests: int = Field(default=60, gt=0)
+    integration_rate_limit_window_seconds: int = Field(default=60, gt=0)
+
+    # Tamaño máximo del cuerpo en las rutas de solicitudes (413 si se supera).
+    max_body_bytes: int = Field(default=64 * 1024, gt=0)
+
+    # Espera máxima por un bloqueo de fila en MariaDB (por sesión). Al vencer: 503.
+    db_lock_wait_timeout_seconds: int = Field(default=5, gt=0, le=60)
+
 
 @lru_cache
 def get_settings() -> Settings:

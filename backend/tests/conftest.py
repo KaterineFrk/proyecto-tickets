@@ -11,6 +11,7 @@
 import os
 import re
 from dataclasses import dataclass
+from datetime import datetime, timedelta
 from pathlib import Path
 
 import pytest
@@ -35,13 +36,33 @@ from fastapi import Depends, FastAPI  # noqa: E402
 from fastapi.testclient import TestClient  # noqa: E402
 
 from app.auth.dependencies import CurrentIntegration, require_role  # noqa: E402
-from app.auth.rate_limit import LoginRateLimiter, get_login_limiter  # noqa: E402
+from app.auth.rate_limit import (  # noqa: E402
+    LoginRateLimiter,
+    RequestRateLimiter,
+    get_integration_limiter,
+    get_login_limiter,
+)
 from app.db import SessionLocal, engine  # noqa: E402
 from app.main import create_app  # noqa: E402
-from app.models import ClientCompany, IntegrationCredential, Organization, User  # noqa: E402
+from app.models import (  # noqa: E402
+    ClientCompany,
+    IntegrationCredential,
+    Organization,
+    Ticket,
+    TicketEvent,
+    User,
+)
+from app.models.ticket import PRIORITY_RANK  # noqa: E402
 from app.models.auth import ROLE_ADMIN, ROLE_AGENT  # noqa: E402
 from app.models.base import utc_now  # noqa: E402
 from app.security import generate_credential, generate_password, hash_password  # noqa: E402
+
+import app.security as security_module  # noqa: E402
+from argon2 import PasswordHasher  # noqa: E402
+
+# Solo en pruebas: Argon2 real pero con costo bajo, para no gastar ~100 ms por hash.
+# Producción usa los parámetros por defecto de argon2-cffi (app/security.py).
+security_module._password_hasher = PasswordHasher(time_cost=1, memory_cost=8 * 1024, parallelism=1)
 
 BACKEND_DIR = Path(__file__).resolve().parents[1]
 DB_OPTIONS = "CHARACTER SET utf8mb4 COLLATE utf8mb4_uca1400_ai_ci"
@@ -116,6 +137,8 @@ def clock() -> FakeClock:
     return FakeClock()
 
 
+
+
 @pytest.fixture
 def limiter(clock: FakeClock) -> LoginRateLimiter:
     return LoginRateLimiter(
@@ -128,11 +151,23 @@ def limiter(clock: FakeClock) -> LoginRateLimiter:
 
 
 @pytest.fixture
-def app(limiter: LoginRateLimiter) -> FastAPI:
+def integration_limiter(clock: FakeClock) -> RequestRateLimiter:
+    """Limitador de integración nuevo en cada prueba (el real es global al proceso)."""
+    return RequestRateLimiter(
+        max_requests=settings.integration_rate_limit_requests,
+        window_seconds=settings.integration_rate_limit_window_seconds,
+        max_entries=settings.login_limiter_max_entries,
+        clock=clock,
+    )
+
+
+@pytest.fixture
+def app(limiter: LoginRateLimiter, integration_limiter: RequestRateLimiter) -> FastAPI:
     application = create_app()
     application.dependency_overrides[get_login_limiter] = lambda: limiter
+    application.dependency_overrides[get_integration_limiter] = lambda: integration_limiter
 
-    # Rutas solo de prueba: los endpoints reales que usan estas dependencias llegan en el bloque 3.
+    # Rutas solo de prueba para las dependencias de auth (bloque 2).
     @application.get("/_prueba/solo-admin", dependencies=[Depends(require_role(ROLE_ADMIN))])
     def solo_admin() -> dict[str, bool]:
         return {"ok": True}
@@ -169,71 +204,146 @@ class Account:
     email: str
     password: str
     role: str
+    full_name: str = ""
+
+
+@dataclass
+class Credential:
+    id: int
+    token: str
+    company_id: int
 
 
 @dataclass
 class SeedData:
     org_a: int
     org_b: int
+    company_a: int  # Org A
+    company_a2: int  # Org A, segunda empresa
+    company_b: int  # Org B
     admin: Account
     agent: Account
+    agent2: Account
     inactive: Account
+    admin_b: Account
     agent_b: Account
-    credential_token: str
+    cred: Credential  # Org A, empresa A
+    cred_a2: Credential  # Org A, MISMA empresa A, otra credencial
+    cred_b: Credential  # Org B, empresa B
+    credential_token: str  # alias de cred.token (pruebas del bloque 2)
     credential_id: int
     inactive_credential_token: str
-    company_a: int
 
 
 @pytest.fixture
 def data(db) -> SeedData:
-    """Dos organizaciones, usuarios con contraseñas aleatorias y credenciales de integración."""
+    """Dos organizaciones con empresas, usuarios (contraseñas aleatorias) y credenciales."""
     now = utc_now()
     org_a = Organization(name="Org A", created_at=now)
     org_b = Organization(name="Org B", created_at=now)
     db.add_all([org_a, org_b])
     db.flush()
     company_a = ClientCompany(org_id=org_a.id, name="Cliente A", created_at=now)
-    db.add(company_a)
+    company_a2 = ClientCompany(org_id=org_a.id, name="Cliente A2", created_at=now)
+    company_b = ClientCompany(org_id=org_b.id, name="Cliente B", created_at=now)
+    db.add_all([company_a, company_a2, company_b])
     db.flush()
 
     def account(org: Organization, email: str, role: str, *, active: bool = True) -> Account:
         password = generate_password()
+        full_name = email.split("@")[0].title()
         user = User(
-            org_id=org.id, email=email, full_name=email.split("@")[0].title(), role=role,
+            org_id=org.id, email=email, full_name=full_name, role=role,
             password_hash=hash_password(password), is_active=active, created_at=now,
         )
         db.add(user)
         db.flush()
-        return Account(user.id, email, password, role)
+        return Account(user.id, email, password, role, full_name)
 
-    def credential(name: str, *, active: bool = True) -> tuple[str, int]:
+    def credential(org: Organization, company: ClientCompany, name: str,
+                   *, active: bool = True) -> Credential:
         generated = generate_credential()
         cred = IntegrationCredential(
-            org_id=org_a.id, client_company_id=company_a.id, name=name,
+            org_id=org.id, client_company_id=company.id, name=name,
             key_prefix=generated.key_prefix, secret_hash=generated.secret_hash,
             is_active=active, created_at=now,
         )
         db.add(cred)
         db.flush()
-        return generated.full_value, cred.id
+        return Credential(cred.id, generated.full_value, company.id)
 
+    cred = credential(org_a, company_a, "Activa")
     seed = SeedData(
         org_a=org_a.id,
         org_b=org_b.id,
+        company_a=company_a.id,
+        company_a2=company_a2.id,
+        company_b=company_b.id,
         admin=account(org_a, "admin@a.test", ROLE_ADMIN),
         agent=account(org_a, "agente@a.test", ROLE_AGENT),
+        agent2=account(org_a, "agente2@a.test", ROLE_AGENT),
         inactive=account(org_a, "inactivo@a.test", ROLE_AGENT, active=False),
+        admin_b=account(org_b, "admin@b.test", ROLE_ADMIN),
         agent_b=account(org_b, "agente@b.test", ROLE_AGENT),
-        credential_token="",
-        credential_id=0,
-        inactive_credential_token="",
-        company_a=company_a.id,
+        cred=cred,
+        cred_a2=credential(org_a, company_a, "Activa 2"),
+        cred_b=credential(org_b, company_b, "Org B"),
+        credential_token=cred.token,
+        credential_id=cred.id,
+        inactive_credential_token=credential(org_a, company_a, "Inactiva", active=False).token,
     )
-    seed.credential_token, seed.credential_id = credential("Activa")
-    seed.inactive_credential_token, _ = credential("Inactiva", active=False)
     db.commit()
     return seed
+
+
+def make_ticket(
+    db,
+    *,
+    org: int,
+    company: int,
+    priority: str = "NORMAL",
+    title: str = "Solicitud de prueba",
+    creator_user: int | None = None,
+    creator_cred: int | None = None,
+    assignee: int | None = None,
+    resolved: bool = False,
+    created_at: datetime | None = None,
+    notes: tuple[str, ...] = (),
+) -> int:
+    """Inserta un ticket coherente con su estado (y sus eventos) directamente en la base,
+    para controlar fechas y estados sin pasar por endpoints de bloques posteriores."""
+    created = created_at or utc_now()
+    taken = created + timedelta(minutes=5) if assignee else None
+    resolved_at = created + timedelta(minutes=30) if resolved else None
+    status = "RESUELTA" if resolved else "EN_ATENCION" if assignee else "PENDIENTE"
+    ticket = Ticket(
+        org_id=org, client_company_id=company, title=title, description="Descripción",
+        priority=priority, priority_rank=PRIORITY_RANK[priority], status=status,
+        origin="INTEGRACION" if creator_cred else "USUARIO",
+        created_by_user_id=creator_user, created_by_credential_id=creator_cred,
+        assignee_id=assignee, taken_at=taken,
+        resolution_comment="Resuelto." if resolved else None, resolved_at=resolved_at,
+        created_at=created, updated_at=resolved_at or taken or created,
+        state_version=3 if resolved else 2 if assignee else 1, tg_sync_status="PENDIENTE",
+    )
+    db.add(ticket)
+    db.flush()
+    events = [TicketEvent(org_id=org, ticket_id=ticket.id, event_type="CREACION",
+                          actor_user_id=creator_user, actor_credential_id=creator_cred,
+                          created_at=created)]
+    if assignee:
+        events.append(TicketEvent(org_id=org, ticket_id=ticket.id, event_type="TOMA",
+                                  actor_user_id=assignee, created_at=taken))
+        for i, body in enumerate(notes, start=1):
+            events.append(TicketEvent(org_id=org, ticket_id=ticket.id, event_type="NOTA",
+                                      actor_user_id=assignee, body=body,
+                                      created_at=taken + timedelta(minutes=i)))
+    if resolved:
+        events.append(TicketEvent(org_id=org, ticket_id=ticket.id, event_type="RESOLUCION",
+                                  actor_user_id=assignee, created_at=resolved_at))
+    db.add_all(events)
+    db.commit()
+    return ticket.id
 
 
 def client_from_ip(app: FastAPI, ip: str) -> TestClient:
@@ -247,3 +357,16 @@ def login(client: TestClient, email: str, password: str):
 
 def bearer(token: str) -> dict[str, str]:
     return {"Authorization": f"Bearer {token}"}
+
+
+def session_headers(client: TestClient, account: Account) -> dict[str, str]:
+    response = login(client, account.email, account.password)
+    assert response.status_code == 200, response.text
+    return bearer(response.json()["token"])
+
+
+def integration_headers(credential: Credential, key: str | None = None) -> dict[str, str]:
+    headers = bearer(credential.token)
+    if key is not None:
+        headers["Idempotency-Key"] = key
+    return headers

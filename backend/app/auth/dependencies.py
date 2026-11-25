@@ -21,6 +21,7 @@ from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from sqlalchemy.orm import Session
 
 from app.auth.audit import log_security_event
+from app.auth.rate_limit import RequestRateLimiter, get_integration_limiter
 from app.auth.service import (
     AuthenticatedUser,
     IntegrationPrincipal,
@@ -28,7 +29,7 @@ from app.auth.service import (
     authenticate_session,
 )
 from app.db import get_db
-from app.errors import forbidden, unauthorized
+from app.errors import forbidden, too_many_requests, unauthorized
 from app.security import CREDENTIAL_TOKEN_RE
 
 MAX_TOKEN_LENGTH = 512
@@ -93,6 +94,32 @@ def get_integration_credential(
 
 CurrentUser = Annotated[AuthenticatedUser, Depends(get_current_user)]
 CurrentIntegration = Annotated[IntegrationPrincipal, Depends(get_integration_credential)]
+
+
+def get_rate_limited_integration(
+    principal: CurrentIntegration,
+    request: Request,
+    limiter: Annotated[RequestRateLimiter, Depends(get_integration_limiter)],
+) -> IntegrationPrincipal:
+    """Credencial válida + límite de peticiones por credencial (429 con Retry-After).
+    Orden: 401 (credencial inválida) antes que 429; solo cuentan peticiones autenticadas."""
+    retry_after = limiter.hit(f"credencial:{principal.credential_id}")
+    if retry_after is not None:
+        log_security_event(
+            "integracion_limitada",
+            ip=client_ip(request),
+            credential_id=principal.credential_id,
+            reintentar_en_s=retry_after,
+        )
+        raise too_many_requests(
+            "demasiadas_peticiones",
+            "Demasiadas peticiones con esta credencial. Espera antes de reintentar.",
+            retry_after,
+        )
+    return principal
+
+
+RateLimitedIntegration = Annotated[IntegrationPrincipal, Depends(get_rate_limited_integration)]
 
 
 def require_role(*roles: str) -> Callable[..., AuthenticatedUser]:

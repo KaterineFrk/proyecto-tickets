@@ -4,21 +4,36 @@ Orden de validación del reto: 401 → 404 → 403 → 409. Las dependencias de 
 y rol corren antes de validar el cuerpo, así que con JSON bien formado el orden es
 401 → 403 → 422. Excepción documentada: un JSON mal formado responde 422 antes que 401,
 porque FastAPI lee el JSON antes de resolver las dependencias (no revela ningún dato).
+
+Acciones (tomar, notas, resolver): el rol y el responsable se revisan en el servicio,
+DESPUÉS del ámbito, para respetar 404 antes que 403. Un cuerpo inválido responde 422
+antes que 404 (FastAPI lo valida antes del servicio); tampoco revela ningún dato.
 """
 
-from typing import Annotated, Literal
+from collections.abc import Callable
+from typing import Annotated, Literal, TypeVar
 
 from fastapi import APIRouter, Depends, Path, Query, Response, status
 from sqlalchemy.orm import Session
 
-from app.auth.dependencies import CurrentUser, require_role
-from app.auth.service import AuthenticatedUser
+from app.auth.dependencies import ActionPrincipal, CurrentUser, require_role
+from app.auth.service import AuthenticatedUser, IntegrationPrincipal
 from app.db import get_db
-from app.errors import error_responses
+from app.errors import ApiError, conflict, error_responses, forbidden, not_found
 from app.models.auth import ROLE_ADMIN, ROLE_AGENT
-from app.tickets import service
+from app.tickets import actions, service
+from app.tickets.domain import ActionForbidden, Actor, TicketConflict, TicketNotFound
 from app.tickets.pagination import MAX_CURSOR_LENGTH
-from app.tickets.schemas import MAX_ID, PanelTicketCreate, PanelTicketDetail, TicketPage
+from app.tickets.schemas import (
+    MAX_ID,
+    NoteCreate,
+    PanelTicketCreate,
+    PanelTicketDetail,
+    ResolveRequest,
+    TicketPage,
+)
+
+T = TypeVar("T")
 
 router = APIRouter(prefix="/tickets", tags=["solicitudes (panel)"])
 
@@ -110,4 +125,107 @@ def get_ticket(
     user: CurrentUser,
     db: DbSession,
 ) -> PanelTicketDetail:
+    return service.get_panel_detail(db, user, ticket_id)
+
+
+# ------------------------------------------------------- acciones: tomar, notas, resolver
+
+TicketId = Annotated[int, Path(gt=0, le=MAX_ID)]
+
+
+def _http_error(exc: Exception) -> ApiError:
+    """Traduce las excepciones de dominio (las mismas que usará Telegram) a HTTP."""
+    if isinstance(exc, TicketNotFound):
+        return not_found()
+    if isinstance(exc, ActionForbidden):
+        return forbidden()
+    if isinstance(exc, TicketConflict):
+        data = None
+        if exc.assignee is not None:
+            data = {"assignee": {"id": exc.assignee[0], "full_name": exc.assignee[1]}}
+        return conflict(exc.code, exc.message, data=data)
+    raise exc
+
+
+def _run(action: Callable[[], T]) -> T:
+    try:
+        return action()
+    except (TicketNotFound, ActionForbidden, TicketConflict) as exc:
+        raise _http_error(exc) from None
+
+
+def _user_or_deny(db: Session, principal: AuthenticatedUser | IntegrationPrincipal,
+                  ticket_id: int) -> AuthenticatedUser:
+    """Una integración no toma, anota ni resuelve: 404 fuera de su ámbito, 403 si es suya."""
+    if isinstance(principal, IntegrationPrincipal):
+        _run(lambda: actions.deny_integration_action(db, principal, ticket_id))
+    assert isinstance(principal, AuthenticatedUser)
+    return principal
+
+
+@router.post(
+    "/{ticket_id}/tomar",
+    response_model=PanelTicketDetail,
+    summary="Tomar una solicitud (Agente)",
+    description=(
+        "Pendiente → En atención con el agente como responsable y un evento TOMA. Si ya es "
+        "del mismo agente: 200 con la asignación actual, sin evento nuevo, y "
+        "`Idempotent-Replayed: true`. De otro agente: 409 `ya_tomada` con "
+        "`error.data.assignee`. Resuelta: 409 `ya_resuelta`. Administrador: 403. "
+        "Credencial de integración válida: 404 fuera de su ámbito, 403 si es suya."
+    ),
+    responses=error_responses(401, 403, 404, 409, 429, 503),
+)
+def take_ticket(
+    ticket_id: TicketId, principal: ActionPrincipal, response: Response, db: DbSession
+) -> PanelTicketDetail:
+    user = _user_or_deny(db, principal, ticket_id)
+    result = _run(lambda: actions.take_ticket(db, Actor.from_user(user), ticket_id))
+    if result.outcome == "YA_ERA_TUYA":
+        response.headers["Idempotent-Replayed"] = "true"
+    return service.get_panel_detail(db, user, ticket_id)
+
+
+@router.post(
+    "/{ticket_id}/notas",
+    status_code=status.HTTP_201_CREATED,
+    response_model=PanelTicketDetail,
+    summary="Agregar una nota de avance (responsable)",
+    description=(
+        "Solo el responsable, solo En atención. No cambia el estado. Otro usuario (o una "
+        "Pendiente, que no tiene responsable): 403. Resuelta: 409 `no_admite_notas`."
+    ),
+    responses=error_responses(401, 403, 404, 409, 413, 422, 429, 503),
+)
+def add_note(
+    ticket_id: TicketId, payload: NoteCreate, principal: ActionPrincipal, db: DbSession
+) -> PanelTicketDetail:
+    user = _user_or_deny(db, principal, ticket_id)
+    _run(lambda: actions.add_note(db, Actor.from_user(user), ticket_id, payload.body))
+    return service.get_panel_detail(db, user, ticket_id)
+
+
+@router.post(
+    "/{ticket_id}/resolver",
+    response_model=PanelTicketDetail,
+    summary="Resolver una solicitud (responsable)",
+    description=(
+        "Solo el responsable de una En atención. Repetir con el mismo comentario (tras "
+        "recortar espacios): 200 con el resultado existente y `Idempotent-Replayed: true`. "
+        "Con otro comentario: 409 `resolucion_distinta` (se conserva el original)."
+    ),
+    responses=error_responses(401, 403, 404, 409, 413, 422, 429, 503),
+)
+def resolve_ticket(
+    ticket_id: TicketId,
+    payload: ResolveRequest,
+    principal: ActionPrincipal,
+    response: Response,
+    db: DbSession,
+) -> PanelTicketDetail:
+    user = _user_or_deny(db, principal, ticket_id)
+    result = _run(lambda: actions.resolve_ticket(db, Actor.from_user(user), ticket_id,
+                                                 payload.comment))
+    if result.outcome == "YA_RESUELTA_IGUAL":
+        response.headers["Idempotent-Replayed"] = "true"
     return service.get_panel_detail(db, user, ticket_id)

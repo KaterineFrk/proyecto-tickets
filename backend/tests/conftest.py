@@ -10,6 +10,7 @@
 
 import os
 import re
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -34,6 +35,7 @@ from alembic import command  # noqa: E402
 from alembic.config import Config  # noqa: E402
 from fastapi import Depends, FastAPI  # noqa: E402
 from fastapi.testclient import TestClient  # noqa: E402
+from sqlalchemy import event  # noqa: E402
 
 from app.auth.dependencies import CurrentIntegration, require_role  # noqa: E402
 from app.auth.rate_limit import (  # noqa: E402
@@ -97,6 +99,34 @@ def test_database() -> str:
     return TEST_DB
 
 
+@contextmanager
+def foreign_key_checks_disabled():
+    """SOLO en pruebas, SOLO durante `alembic upgrade`: las conexiones nuevas del engine
+    arrancan con foreign_key_checks = 0.
+
+    La migración 0001 agrega 16 llaves foráneas con ALTER TABLE. Con las comprobaciones
+    activas, MariaDB copia la tabla en cada una (~2,5 s por recreación); desactivadas,
+    puede agregarlas en el sitio. Las tablas están recién creadas y vacías, así que no
+    hay datos que validar, y las FK resultantes son idénticas (lo verifica alembic check
+    en test_migrations.py). Las migraciones no se tocan.
+
+    Al salir se quita el listener y se descartan las conexiones del pool: las pruebas
+    corren con conexiones nuevas, con foreign_key_checks = 1 (por defecto).
+    """
+
+    def disable(dbapi_connection, _record) -> None:
+        with dbapi_connection.cursor() as cursor:
+            cursor.execute("SET SESSION foreign_key_checks = 0")
+
+    engine.dispose()
+    event.listen(engine, "connect", disable)
+    try:
+        yield
+    finally:
+        event.remove(engine, "connect", disable)
+        engine.dispose()
+
+
 @pytest.fixture(autouse=True)
 def fresh_schema(test_database: str):
     """Antes de cada prueba: DROP + CREATE DATABASE (usuario de la app) y migraciones."""
@@ -111,7 +141,8 @@ def fresh_schema(test_database: str):
     config = Config(str(BACKEND_DIR / "alembic.ini"))
     config.set_main_option("script_location", str(BACKEND_DIR / "alembic"))
     config.attributes["configure_logger"] = False
-    command.upgrade(config, "head")
+    with foreign_key_checks_disabled():
+        command.upgrade(config, "head")
     yield
     engine.dispose()
 
@@ -312,7 +343,9 @@ def make_ticket(
 ) -> int:
     """Inserta un ticket coherente con su estado (y sus eventos) directamente en la base,
     para controlar fechas y estados sin pasar por endpoints de bloques posteriores."""
-    created = created_at or utc_now()
+    # Por defecto, una hora atrás: así taken_at y resolved_at (+5 y +30 min) no quedan en el
+    # futuro y una toma o resolución real posterior respeta los CHECK de orden de fechas.
+    created = created_at or (utc_now() - timedelta(hours=1))
     taken = created + timedelta(minutes=5) if assignee else None
     resolved_at = created + timedelta(minutes=30) if resolved else None
     status = "RESUELTA" if resolved else "EN_ATENCION" if assignee else "PENDIENTE"

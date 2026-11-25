@@ -477,49 +477,80 @@ erDiagram
 
 ### 5.1 Responsable único
 
-La toma, desde el panel o desde Telegram, ejecuta una sola sentencia atómica:
+La toma, desde el panel o desde Telegram (las dos usan la misma función de servicio), es **una transacción corta** con cuatro pasos:
 
-```sql
-UPDATE tickets
-   SET status = 'EN_ATENCION', assignee_id = :agente, taken_at = :ahora,
-       updated_at = :ahora, state_version = state_version + 1,
-       tg_sync_status = CASE WHEN tg_sync_status = 'SINCRONIZADO'
-                             THEN 'PENDIENTE' ELSE tg_sync_status END
- WHERE id = :id AND org_id = :org AND status = 'PENDIENTE';
-```
+1. **Ámbito, sin bloqueo:** `SELECT id FROM tickets WHERE id = :id AND org_id = :org`. Si no hay fila: `404`. Al ser una lectura sin bloqueo, una petición de otra organización nunca espera la fila de un ticket ajeno, así que el tiempo de espera no delata que existe.
+2. **Permiso:** si quien toma no es `AGENTE`: `403`. El rol se revisa aquí, después del ámbito, y no antes con una dependencia de rol: así se respeta el orden del reto (404 antes que 403).
+3. **Bloqueo de la fila, solo sobre `tickets`:**
 
-- **Si actualiza 1 fila:** ganó. En la misma transacción inserta el evento `TOMA` y confirma.
-- **Si actualiza 0 filas:** relee el ticket.
-  - Está `EN_ATENCION` con `assignee_id = :agente`: devuelve la asignación actual, sin nuevo evento.
-  - Tiene otro responsable: responde `409` con el nombre del responsable.
-  - Está `RESUELTA`: responde `409` sin cambios.
-  - No existe en la organización: responde `404`.
+   ```sql
+   SELECT status, assignee_id, resolution_comment, state_version
+     FROM tickets
+    WHERE id = :id AND org_id = :org
+      FOR UPDATE;
+   ```
 
-InnoDB bloquea la fila durante el `UPDATE`. Dos tomas simultáneas, aunque lleguen por canales distintos, se serializan y solo una cumple `status = 'PENDIENTE'`. Si un error de la aplicación intentara insertar otro evento `TOMA`, el `UNIQUE (ticket_id, once_key)` lo rechazaría.
+   Va sin JOIN: MariaDB no admite `FOR UPDATE OF <tabla>`, así que un JOIN bloquearía también las filas unidas (por ejemplo, la del usuario responsable).
+4. **Decisión con el estado leído:**
+   - `PENDIENTE`: `UPDATE` condicional y, en la **misma** transacción, el `INSERT` del evento `TOMA` (con `created_at = taken_at`). Luego COMMIT.
 
-La resolución sigue el mismo patrón:
+     ```sql
+     UPDATE tickets
+        SET status = 'EN_ATENCION', assignee_id = :agente, taken_at = :ahora,
+            updated_at = :ahora, state_version = state_version + 1,
+            tg_sync_status = CASE WHEN tg_sync_status = 'SINCRONIZADO'
+                                  THEN 'PENDIENTE' ELSE tg_sync_status END
+      WHERE id = :id AND org_id = :org AND status = 'PENDIENTE';
+     ```
 
-```sql
-UPDATE tickets
-   SET status = 'RESUELTA', resolution_comment = :comentario, resolved_at = :ahora,
-       updated_at = :ahora, state_version = state_version + 1,
-       tg_sync_status = CASE WHEN tg_sync_status = 'SINCRONIZADO'
-                             THEN 'PENDIENTE' ELSE tg_sync_status END
- WHERE id = :id AND org_id = :org
-   AND status = 'EN_ATENCION' AND assignee_id = :yo;
-```
+   - `EN_ATENCION` con `assignee_id = :agente`: devuelve la asignación actual, sin escritura ni evento nuevo (`200` con `Idempotent-Replayed: true`).
+   - `EN_ATENCION` de otro agente: `409 ya_tomada`, con el responsable en `error.data.assignee`.
+   - `RESUELTA`: `409 ya_resuelta`, sin cambios.
 
-**Por qué el `CASE` va en la misma sentencia.** El CHECK `tg_sync_status <> 'SINCRONIZADO' OR tg_synced_version = state_version` se evalúa sobre la fila resultante. Si la toma o la resolución solo incrementaran `state_version` en un ticket ya publicado (`SINCRONIZADO`), la fila quedaría con `tg_synced_version < state_version` y el `UPDATE` fallaría por el CHECK. Por eso, en la misma sentencia:
+**Por qué hace falta el bloqueo.** La transacción de la petición abre su foto (REPEATABLE READ) en la primera lectura, la de la autenticación. Si la toma fuera solo el `UPDATE` condicional y, al no afectar filas, se releyera el ticket con un `SELECT` normal, esa relectura vería **la foto vieja**: Pendiente y sin responsable. Respondería mal en lugar de un `409` con el nombre. `SELECT ... FOR UPDATE` es una **lectura actual**: quien llega segundo espera el COMMIT del primero y lee el estado ya cambiado. Toda decisión se toma sobre esa lectura.
+
+**Orden de bloqueo.** Tomar, anotar y resolver siempre bloquean primero la fila del ticket y después insertan el evento. Como las tres usan el mismo orden, no se forman ciclos de deadlock entre ellas. Si igual ocurre un deadlock (1213), la transacción se reintenta una vez desde cero. Si la espera de un bloqueo supera `innodb_lock_wait_timeout` (5 s), la respuesta es `503` genérico.
+
+**Tres barreras independientes para que gane exactamente uno:**
+
+1. **`FOR UPDATE`:** pone en fila a las tomas simultáneas, aunque lleguen por canales distintos (panel y Telegram).
+2. **`UPDATE ... WHERE status = 'PENDIENTE'`:** también es una lectura actual. Aunque fallara la barrera anterior, solo una fila puede cumplir la condición.
+3. **`UNIQUE (ticket_id, once_key)`:** la base rechaza un segundo evento `TOMA` para el mismo ticket.
+
+El `UPDATE` y el `INSERT` van en la misma transacción. Si cualquiera falla, se deshacen los dos: nunca queda un ticket tomado sin su evento. Además, el CHECK de coherencia impide un `EN_ATENCION` sin responsable ni `taken_at`.
+
+**Notas y resolución** siguen el mismo patrón (ámbito sin bloqueo → `FOR UPDATE` → escritura + evento):
+
+- **Nota:** si quien escribe no es el responsable (incluidos el Administrador y cualquiera en una Pendiente): `403`. Si el ticket está `RESUELTA`: `409 no_admite_notas`. Si no: `INSERT` del evento `NOTA` y actualización de `updated_at` (sin tocar `state_version` ni Telegram). Como la nota y la resolución bloquean la misma fila, nunca queda una `NOTA` posterior a la `RESOLUCION`.
+- **Resolución:** si quien resuelve no es el responsable: `403`. Si está `EN_ATENCION`:
+
+  ```sql
+  UPDATE tickets
+     SET status = 'RESUELTA', resolution_comment = :comentario, resolved_at = :ahora,
+         updated_at = :ahora, state_version = state_version + 1,
+         tg_sync_status = CASE WHEN tg_sync_status = 'SINCRONIZADO'
+                               THEN 'PENDIENTE' ELSE tg_sync_status END
+   WHERE id = :id AND org_id = :org
+     AND status = 'EN_ATENCION' AND assignee_id = :yo;
+  ```
+
+  y el evento `RESOLUCION`. Si ya está `RESUELTA` por el mismo responsable, la app compara **en Python** el comentario recortado con `resolution_comment` (en SQL, la collation sin distinción de mayúsculas daría «Listo» = «listo»):
+  - Igual: devuelve el resultado existente, sin evento (`200` con `Idempotent-Replayed: true`).
+  - Distinto: `409 resolucion_distinta`, conservando el original.
+
+**Por qué el `CASE` va en la misma sentencia.** El CHECK `tg_sync_status <> 'SINCRONIZADO' OR (tg_synced_version IS NOT NULL AND tg_synced_version = state_version)` se evalúa sobre la fila resultante. Si la toma o la resolución solo incrementaran `state_version` en un ticket ya publicado (`SINCRONIZADO`), la fila quedaría con `tg_synced_version < state_version` y el `UPDATE` fallaría por el CHECK. Por eso, en la misma sentencia:
 
 - `SINCRONIZADO` pasa a `PENDIENTE`: el mensaje de Telegram ya no refleja el estado actual.
 - `PENDIENTE` y `FALLIDO` quedan igual: ya indican que falta sincronizar.
 - `ENVIANDO` queda igual: quien tiene el reclamo verá `state_version > v` al cerrar y dejará el ticket en `PENDIENTE` (sección 5.4).
 
-Si la resolución actualiza 0 filas y el ticket ya está `RESUELTA` por el mismo usuario, la app compara el comentario recortado con `resolution_comment`:
+**Integraciones.** Una credencial de integración no puede tomar, anotar ni resolver (en el reto, `alcance.md:44-45`). Las tres rutas distinguen:
 
-- Si es igual, devuelve el resultado existente.
-- Si es distinto, responde `409`.
-- Si quien resuelve no es el responsable, responde `403`.
+| Caso | Respuesta |
+| --- | --- |
+| Token ausente, inválido, vencido, credencial inactiva o usuario inactivo | `401` |
+| Credencial válida, solicitud fuera de su ámbito (del panel, de otra credencial u otra organización) | `404` (`alcance.md:48`, `:111`) |
+| Credencial válida, solicitud creada con esa misma credencial | `403`: conoce la solicitud pero no tiene permiso (`alcance.md:112`) |
 
 ### 5.2 Aislamiento entre organizaciones
 

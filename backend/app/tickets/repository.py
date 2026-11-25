@@ -17,7 +17,7 @@ Reglas:
 
 from datetime import datetime
 
-from sqlalchemy import Row, Select, and_, or_, select
+from sqlalchemy import Row, Select, Update, and_, case, or_, select, update
 from sqlalchemy.orm import Session, aliased
 
 from app.models import (
@@ -33,8 +33,11 @@ from app.models.ticket import (
     ORIGIN_INTEGRATION,
     ORIGIN_USER,
     PRIORITY_RANK,
+    STATUS_IN_PROGRESS,
     STATUS_PENDING,
+    STATUS_RESOLVED,
     TG_PENDING,
+    TG_SYNCED,
 )
 from app.tickets.pagination import IdCursor, QueueCursor
 from app.tickets.scope import TicketScope
@@ -285,6 +288,132 @@ def insert_ticket(
     ))
     db.flush()
     return ticket.id
+
+
+# ------------------------------------------------- acciones: tomar, anotar, resolver
+#
+# Patrón (docs/modelo-datos.md §5.1): ámbito sin bloqueo → FOR UPDATE sobre la fila del
+# ticket → UPDATE condicional + evento en la MISMA transacción. Siempre se bloquea primero
+# la fila del ticket y después se inserta el evento: mismo orden en las tres acciones, sin
+# ciclos de deadlock entre ellas.
+
+
+def scope_statement(scope: TicketScope, ticket_id: int) -> Select:
+    return select(Ticket.id).where(Ticket.id == ticket_id, *_scope_conditions(scope))
+
+
+def ticket_in_scope(db: Session, scope: TicketScope, ticket_id: int) -> bool:
+    """Lectura SIN bloqueo: una petición fuera del ámbito nunca espera la fila de un ticket
+    ajeno (el tiempo de espera no delata que existe)."""
+    return db.scalar(scope_statement(scope, ticket_id)) is not None
+
+
+def lock_statement(org_id: int, ticket_id: int) -> Select:
+    # Solo la tabla tickets: MariaDB no admite FOR UPDATE OF <tabla>, así que un JOIN
+    # bloquearía también las filas unidas (p. ej. la del usuario responsable).
+    return (
+        select(
+            Ticket.status,
+            Ticket.assignee_id,
+            Ticket.resolution_comment,
+            Ticket.state_version,
+        )
+        .where(Ticket.id == ticket_id, Ticket.org_id == org_id)
+        .with_for_update()
+    )
+
+
+def lock_ticket(db: Session, org_id: int, ticket_id: int) -> Row | None:
+    """Lectura ACTUAL con bloqueo de la fila (no la foto de REPEATABLE READ): quien llega
+    segundo espera el COMMIT del primero y ve el estado ya cambiado."""
+    return db.execute(lock_statement(org_id, ticket_id)).one_or_none()
+
+
+def user_full_name(db: Session, org_id: int, user_id: int) -> str:
+    return db.scalar(select(User.full_name).where(User.id == user_id, User.org_id == org_id)) or ""
+
+
+_tg_pending_if_synced = case(
+    (Ticket.tg_sync_status == TG_SYNCED, TG_PENDING), else_=Ticket.tg_sync_status
+)
+
+
+def take_statement(*, org_id: int, ticket_id: int, assignee_id: int, now: datetime) -> Update:
+    """UPDATE condicional de la toma. El CASE pasa SINCRONIZADO a PENDIENTE en la misma
+    sentencia (si no, el CHECK ck_tickets_tg_synced_current fallaría) y deja igual
+    PENDIENTE, ENVIANDO y FALLIDO."""
+    return (
+        update(Ticket)
+        .where(Ticket.id == ticket_id, Ticket.org_id == org_id, Ticket.status == STATUS_PENDING)
+        .values(
+            status=STATUS_IN_PROGRESS,
+            assignee_id=assignee_id,
+            taken_at=now,
+            updated_at=now,
+            state_version=Ticket.state_version + 1,
+            tg_sync_status=_tg_pending_if_synced,
+        )
+        .execution_options(synchronize_session=False)
+    )
+
+
+def resolve_statement(
+    *, org_id: int, ticket_id: int, assignee_id: int, comment: str, now: datetime
+) -> Update:
+    return (
+        update(Ticket)
+        .where(
+            Ticket.id == ticket_id,
+            Ticket.org_id == org_id,
+            Ticket.status == STATUS_IN_PROGRESS,
+            Ticket.assignee_id == assignee_id,
+        )
+        .values(
+            status=STATUS_RESOLVED,
+            resolution_comment=comment,
+            resolved_at=now,
+            updated_at=now,
+            state_version=Ticket.state_version + 1,
+            tg_sync_status=_tg_pending_if_synced,
+        )
+        .execution_options(synchronize_session=False)
+    )
+
+
+def execute_update(db: Session, stmt: Update) -> int:
+    """Filas que cumplieron el WHERE (el dialecto de MySQL usa CLIENT_FOUND_ROWS)."""
+    return db.execute(stmt).rowcount
+
+
+def touch_ticket(db: Session, *, org_id: int, ticket_id: int, now: datetime) -> None:
+    """Una nota actualiza updated_at, pero no state_version ni Telegram."""
+    db.execute(
+        update(Ticket)
+        .where(Ticket.id == ticket_id, Ticket.org_id == org_id)
+        .values(updated_at=now)
+        .execution_options(synchronize_session=False)
+    )
+
+
+def insert_event(
+    db: Session,
+    *,
+    org_id: int,
+    ticket_id: int,
+    event_type: str,
+    actor_user_id: int,
+    created_at: datetime,
+    body: str | None = None,
+) -> None:
+    db.add(TicketEvent(
+        org_id=org_id,
+        ticket_id=ticket_id,
+        event_type=event_type,
+        actor_user_id=actor_user_id,
+        body=body,
+        created_at=created_at,
+    ))
+    db.flush()
 
 
 def insert_idempotency_key(

@@ -34,6 +34,9 @@ class ErrorBody(BaseModel):
     code: str
     message: str
     details: list[ErrorDetail] | None = None
+    # Datos estructurados opcionales, p. ej. {"assignee": {"id", "full_name"}} en el 409
+    # de una toma perdida (el reto pide informar quién es el responsable).
+    data: dict[str, Any] | None = None
 
 
 class ErrorResponse(BaseModel):
@@ -49,6 +52,7 @@ class ApiError(Exception):
         *,
         headers: dict[str, str] | None = None,
         details: list[dict[str, str]] | None = None,
+        data: dict[str, Any] | None = None,
     ) -> None:
         super().__init__(message)
         self.status_code = status_code
@@ -56,6 +60,7 @@ class ApiError(Exception):
         self.message = message
         self.headers = headers
         self.details = details
+        self.data = data
 
 
 class PayloadTooLarge(StarletteHTTPException):
@@ -89,8 +94,8 @@ def not_found() -> ApiError:
     return ApiError(status.HTTP_404_NOT_FOUND, "no_encontrado", "Recurso no encontrado.")
 
 
-def conflict(code: str, message: str) -> ApiError:
-    return ApiError(status.HTTP_409_CONFLICT, code, message)
+def conflict(code: str, message: str, *, data: dict[str, Any] | None = None) -> ApiError:
+    return ApiError(status.HTTP_409_CONFLICT, code, message, data=data)
 
 
 def invalid_field(field: str, message: str) -> ApiError:
@@ -109,10 +114,17 @@ def too_many_requests(code: str, message: str, retry_after: int) -> ApiError:
     )
 
 
-def _body(code: str, message: str, details: list[dict[str, str]] | None = None) -> dict[str, Any]:
+def _body(
+    code: str,
+    message: str,
+    details: list[dict[str, str]] | None = None,
+    data: dict[str, Any] | None = None,
+) -> dict[str, Any]:
     error: dict[str, Any] = {"code": code, "message": message}
     if details is not None:
         error["details"] = details
+    if data is not None:
+        error["data"] = data
     return {"error": error}
 
 
@@ -141,7 +153,7 @@ def install_error_handlers(app: FastAPI) -> None:
     async def api_error_handler(_: Request, exc: ApiError) -> JSONResponse:
         return JSONResponse(
             status_code=exc.status_code,
-            content=_body(exc.code, exc.message, exc.details),
+            content=_body(exc.code, exc.message, exc.details, exc.data),
             headers=exc.headers,
         )
 

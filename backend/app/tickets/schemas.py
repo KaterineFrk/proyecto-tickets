@@ -42,6 +42,38 @@ class _TicketInput(BaseModel):
         return value or None
 
 
+def _reject_nul(value: str) -> str:
+    if "\x00" in value:
+        raise ValueError("contiene un carácter no permitido")
+    return value
+
+
+class NoteCreate(BaseModel):
+    """Nota de avance: 1 a 4000 caracteres tras recortar espacios (alcance.md:28)."""
+
+    model_config = ConfigDict(strict=True, extra="forbid")
+
+    body: Description
+
+    @field_validator("body")
+    @classmethod
+    def _no_nul(cls, value: str) -> str:
+        return _reject_nul(value)
+
+
+class ResolveRequest(BaseModel):
+    """Comentario de resolución obligatorio: 1 a 4000 caracteres (alcance.md:27)."""
+
+    model_config = ConfigDict(strict=True, extra="forbid")
+
+    comment: Description
+
+    @field_validator("comment")
+    @classmethod
+    def _no_nul(cls, value: str) -> str:
+        return _reject_nul(value)
+
+
 class PanelTicketCreate(_TicketInput):
     """Creación desde el panel (ADMIN): elige la empresa cliente de su organización."""
 

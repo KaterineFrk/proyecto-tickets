@@ -96,13 +96,9 @@ CurrentUser = Annotated[AuthenticatedUser, Depends(get_current_user)]
 CurrentIntegration = Annotated[IntegrationPrincipal, Depends(get_integration_credential)]
 
 
-def get_rate_limited_integration(
-    principal: CurrentIntegration,
-    request: Request,
-    limiter: Annotated[RequestRateLimiter, Depends(get_integration_limiter)],
-) -> IntegrationPrincipal:
-    """Credencial válida + límite de peticiones por credencial (429 con Retry-After).
-    Orden: 401 (credencial inválida) antes que 429; solo cuentan peticiones autenticadas."""
+def _enforce_integration_limit(
+    limiter: RequestRateLimiter, principal: IntegrationPrincipal, request: Request
+) -> None:
     retry_after = limiter.hit(f"credencial:{principal.credential_id}")
     if retry_after is not None:
         log_security_event(
@@ -116,10 +112,58 @@ def get_rate_limited_integration(
             "Demasiadas peticiones con esta credencial. Espera antes de reintentar.",
             retry_after,
         )
+
+
+def get_rate_limited_integration(
+    principal: CurrentIntegration,
+    request: Request,
+    limiter: Annotated[RequestRateLimiter, Depends(get_integration_limiter)],
+) -> IntegrationPrincipal:
+    """Credencial válida + límite de peticiones por credencial (429 con Retry-After).
+    Orden: 401 (credencial inválida) antes que 429; solo cuentan peticiones autenticadas."""
+    _enforce_integration_limit(limiter, principal, request)
     return principal
 
 
 RateLimitedIntegration = Annotated[IntegrationPrincipal, Depends(get_rate_limited_integration)]
+
+
+def get_action_principal(
+    request: Request,
+    credentials: Annotated[HTTPAuthorizationCredentials | None, Depends(user_bearer)],
+    db: Annotated[Session, Depends(get_db)],
+    limiter: Annotated[RequestRateLimiter, Depends(get_integration_limiter)],
+) -> AuthenticatedUser | IntegrationPrincipal:
+    """Solo para tomar, anotar y resolver: distingue "no autenticado" de "sin permiso".
+
+    - Token ausente, inválido, vencido o de usuario inactivo → 401.
+    - Credencial de integración VÁLIDA y activa → se devuelve su principal; la ruta
+      responde 404 si la solicitud está fuera de su ámbito y 403 si es suya
+      (alcance.md:44-45, 48, 111-112). Cuenta para su límite de peticiones.
+    - Sesión válida → el usuario; el rol y el responsable se revisan en el servicio.
+
+    No reemplaza a get_current_user ni a get_integration_credential: es una dependencia
+    aparte que reutiliza las mismas funciones de autenticación.
+    """
+    token = _bearer_token(credentials)
+    if CREDENTIAL_TOKEN_RE.match(token):
+        principal = authenticate_credential(db, token)
+        if principal is None:
+            log_security_event(
+                "credencial_rechazada", ip=client_ip(request), prefijo=token.partition("_")[0]
+            )
+            raise unauthorized()
+        _enforce_integration_limit(limiter, principal, request)
+        return principal
+    user = authenticate_session(db, token)
+    if user is None:
+        raise unauthorized()
+    return user
+
+
+ActionPrincipal = Annotated[
+    AuthenticatedUser | IntegrationPrincipal, Depends(get_action_principal)
+]
 
 
 def require_role(*roles: str) -> Callable[..., AuthenticatedUser]:

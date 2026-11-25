@@ -181,3 +181,33 @@ def test_sin_consultas_n_mas_1(client, data, db, sql_counter):
     assert count(lambda: client.get("/tickets/mias", headers=headers)) == 2
     assert count(lambda: client.get(f"/tickets/{ticket_id}", headers=headers)) == 3
     assert count(lambda: client.get("/integracion/tickets", headers=integration_headers(data.cred))) == 2
+
+
+def test_planes_de_las_acciones(db, data):
+    """Ámbito, bloqueo y UPDATE de toma y resolución: todos por clave primaria (una fila)."""
+    _bulk_tickets(db, data)
+    pending_id = db.execute(text(
+        "SELECT MIN(id) FROM tickets WHERE org_id = :o AND status = 'PENDIENTE'"),
+        {"o": data.org_a}).scalar()
+    in_progress_id = db.execute(text(
+        "SELECT MIN(id) FROM tickets WHERE org_id = :o AND status = 'EN_ATENCION'"),
+        {"o": data.org_a}).scalar()
+    panel = TicketScope(org_id=data.org_a)
+    now = BASE + timedelta(days=1)
+
+    cases = {
+        "Ámbito (sin bloqueo)": repository.scope_statement(panel, pending_id),
+        "Bloqueo FOR UPDATE": repository.lock_statement(data.org_a, pending_id),
+        "UPDATE de toma": repository.take_statement(
+            org_id=data.org_a, ticket_id=pending_id, assignee_id=data.agent.id, now=now),
+        "UPDATE de resolución": repository.resolve_statement(
+            org_id=data.org_a, ticket_id=in_progress_id, assignee_id=data.agent.id,
+            comment="Ok", now=now),
+    }
+    for title, stmt in cases.items():
+        rows = explain(stmt)
+        show(title, rows)
+        t = plan_for(rows, "tickets")
+        assert t["key"] == "PRIMARY", title
+        assert t["type"] in ("const", "range"), title
+        assert int(t["rows"]) == 1, title

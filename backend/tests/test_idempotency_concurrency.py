@@ -59,14 +59,16 @@ def _post_in_thread(client, data, payload: dict) -> tuple[threading.Thread, dict
 
 def test_segunda_peticion_espera_y_devuelve_la_existente(client, data, db):
     session, ticket_id = _open_competing_transaction(data, PAYLOAD)
-    thread, result = _post_in_thread(client, data, PAYLOAD)
-    time.sleep(1.0)  # la petición queda esperando el bloqueo de la llave única
-    assert thread.is_alive()
-
-    session.commit()
-    session.close()
+    try:
+        thread, result = _post_in_thread(client, data, PAYLOAD)
+        time.sleep(1.0)  # la petición queda esperando el bloqueo de la llave única
+        waiting = thread.is_alive()
+        session.commit()
+    finally:
+        session.close()  # siempre: un bloqueo abierto trabaría la prueba siguiente
     thread.join(timeout=10)
 
+    assert waiting
     response = result["response"]
     assert response.status_code == 200
     assert response.headers["Idempotent-Replayed"] == "true"

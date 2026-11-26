@@ -50,6 +50,8 @@ from app.models import (  # noqa: E402
     ClientCompany,
     IntegrationCredential,
     Organization,
+    TelegramDestination,
+    TelegramLink,
     Ticket,
     TicketEvent,
     User,
@@ -58,6 +60,9 @@ from app.models.ticket import PRIORITY_RANK  # noqa: E402
 from app.models.auth import ROLE_ADMIN, ROLE_AGENT  # noqa: E402
 from app.models.base import utc_now  # noqa: E402
 from app.security import generate_credential, generate_password, hash_password  # noqa: E402
+from app.telegram.clients import TelegramClients, get_telegram_clients  # noqa: E402
+from app.telegram.dependencies import get_sync_scheduler  # noqa: E402
+from tests.fake_telegram import FakeTelegramClient  # noqa: E402
 
 import app.security as security_module  # noqa: E402
 from argon2 import PasswordHasher  # noqa: E402
@@ -193,10 +198,24 @@ def integration_limiter(clock: FakeClock) -> RequestRateLimiter:
 
 
 @pytest.fixture
-def app(limiter: LoginRateLimiter, integration_limiter: RequestRateLimiter) -> FastAPI:
+def telegram() -> TelegramClients:
+    """Clientes de Telegram falsos en modo "conectado": el "real" graba llamadas y simula
+    fallos; el simulado es el que usan los destinos is_simulated (Vertex). Sin red."""
+    return TelegramClients(
+        mode="conectado",
+        real=FakeTelegramClient(),
+        simulated=FakeTelegramClient(simulated=True),
+    )
+
+
+@pytest.fixture
+def app(
+    limiter: LoginRateLimiter, integration_limiter: RequestRateLimiter, telegram: TelegramClients
+) -> FastAPI:
     application = create_app()
     application.dependency_overrides[get_login_limiter] = lambda: limiter
     application.dependency_overrides[get_integration_limiter] = lambda: integration_limiter
+    application.dependency_overrides[get_telegram_clients] = lambda: telegram
 
     # Rutas solo de prueba para las dependencias de auth (bloque 2).
     @application.get("/_prueba/solo-admin", dependencies=[Depends(require_role(ROLE_ADMIN))])
@@ -403,3 +422,60 @@ def integration_headers(credential: Credential, key: str | None = None) -> dict[
     if key is not None:
         headers["Idempotency-Key"] = key
     return headers
+
+
+# --------------------------------------------------------------------------- Telegram
+
+CHAT_A = -1001000000001  # destino "real" de Org A (cliente falso, sin red)
+CHAT_B = -1001000000002  # destino SIMULADO de Org B
+
+
+@dataclass
+class TelegramSetup:
+    chat_a: int
+    chat_b: int
+    tg_agent: int  # vínculo de data.agent (Org A)
+    tg_agent2: int
+    tg_inactive: int
+    tg_admin: int
+    tg_agent_b: int  # vínculo de data.agent_b (Org B)
+
+
+@pytest.fixture
+def tg(db, data) -> TelegramSetup:
+    """Destinos (A real, B simulado) y vínculos Telegram de los usuarios de prueba."""
+    now = utc_now()
+    db.add_all([
+        TelegramDestination(org_id=data.org_a, chat_id=CHAT_A, is_simulated=False, created_at=now),
+        TelegramDestination(org_id=data.org_b, chat_id=CHAT_B, is_simulated=True, created_at=now),
+    ])
+    links = {"tg_agent": (data.agent, 5001), "tg_agent2": (data.agent2, 5002),
+             "tg_inactive": (data.inactive, 5003), "tg_admin": (data.admin, 5004),
+             "tg_agent_b": (data.agent_b, 6001)}
+    org_of = {data.agent.id: data.org_a, data.agent2.id: data.org_a, data.inactive.id: data.org_a,
+              data.admin.id: data.org_a, data.agent_b.id: data.org_b}
+    for account, tg_id in links.values():
+        db.add(TelegramLink(org_id=org_of[account.id], user_id=account.id, tg_user_id=tg_id,
+                            created_at=now))
+    db.commit()
+    return TelegramSetup(chat_a=CHAT_A, chat_b=CHAT_B,
+                         **{name: tg_id for name, (_, tg_id) in links.items()})
+
+
+@pytest.fixture
+def no_sync(app: FastAPI) -> None:
+    """Desactiva la sincronización tras crear/tomar/resolver (pruebas que miran tg_* antes)."""
+    app.dependency_overrides[get_sync_scheduler] = lambda: (lambda tasks, ticket_id: None)
+
+
+def callback_update(update_id: int, *, from_id: int, chat_id: int, message_id: int,
+                    data: str, callback_id: str = "cb-1") -> dict:
+    return {
+        "update_id": update_id,
+        "callback_query": {
+            "id": callback_id,
+            "from": {"id": from_id, "is_bot": False, "first_name": "Prueba"},
+            "message": {"message_id": message_id, "chat": {"id": chat_id, "type": "private"}},
+            "data": data,
+        },
+    }

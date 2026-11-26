@@ -1,3 +1,31 @@
+# Mínimo privilegio: ningún servicio recibe el .env completo (no se usa env_file). Cada uno
+# recibe solo las variables que usa; Compose las lee del .env para interpolarlas.
+# DB_ROOT_PASSWORD solo llega a db (para inicializar MariaDB) y a tests (para crear la base _test).
+
+# Variables comunes de la API y del servicio de Telegram. Los valores por defecto (${X:-v})
+# coinciden con los de app/config.py: si no están en tu .env, se usa el mismo valor.
+x-app-environment: &app-environment
+  # Dentro de la red de Docker la base se llama "db" y escucha en 3306.
+  DB_HOST: db
+  DB_PORT: 3306
+  DB_NAME: ${DB_NAME}
+  DB_USER: ${DB_USER}
+  DB_PASSWORD: ${DB_PASSWORD}
+  SESSION_TTL_HOURS: ${SESSION_TTL_HOURS:-8}
+  FRONTEND_ORIGIN: ${FRONTEND_ORIGIN:-http://localhost:5173}
+  LOGIN_MAX_FAILURES_PER_EMAIL_IP: ${LOGIN_MAX_FAILURES_PER_EMAIL_IP:-5}
+  LOGIN_MAX_FAILURES_PER_IP: ${LOGIN_MAX_FAILURES_PER_IP:-20}
+  LOGIN_WINDOW_SECONDS: ${LOGIN_WINDOW_SECONDS:-900}
+  LOGIN_LIMITER_MAX_ENTRIES: ${LOGIN_LIMITER_MAX_ENTRIES:-10000}
+  INTEGRATION_RATE_LIMIT_REQUESTS: ${INTEGRATION_RATE_LIMIT_REQUESTS:-60}
+  INTEGRATION_RATE_LIMIT_WINDOW_SECONDS: ${INTEGRATION_RATE_LIMIT_WINDOW_SECONDS:-60}
+  MAX_BODY_BYTES: ${MAX_BODY_BYTES:-65536}
+  DB_LOCK_WAIT_TIMEOUT_SECONDS: ${DB_LOCK_WAIT_TIMEOUT_SECONDS:-5}
+  # Obligatorio ("conectado" o "simulado"). Si falta, la API y el poller no arrancan y
+  # explican qué agregar (vacío aquí = ausente; no tiene valor por defecto a propósito).
+  TELEGRAM_MODE: ${TELEGRAM_MODE:-}
+  TELEGRAM_BOT_TOKEN: ${TELEGRAM_BOT_TOKEN:-}
+
 services:
   db:
     image: mariadb:11.4
@@ -22,25 +50,39 @@ services:
   api:
     build:
       context: ./backend
-      target: runtime  # sin pytest ni httpx
+      target: runtime  # sin pytest
     container_name: mesa_api
     restart: unless-stopped
-    env_file: .env
     environment:
-      # Dentro de la red de Docker la base se llama "db" y escucha en 3306.
-      # Esto tiene prioridad sobre DB_HOST/DB_PORT del .env.
-      DB_HOST: db
-      DB_PORT: 3306
+      <<: *app-environment
+      # Solo los usa la semilla (python -m scripts.seed), que se ejecuta en este contenedor.
+      TELEGRAM_CHAT_ID: ${TELEGRAM_CHAT_ID:-}
+      TELEGRAM_AGENT_USER_ID: ${TELEGRAM_AGENT_USER_ID:-}
     ports:
       - "8000:8000"
     depends_on:
       db:
         condition: service_healthy
 
+  # Consulta periódica (getUpdates) de los callbacks del botón Tomar. UNA sola réplica:
+  # Telegram no admite dos getUpdates a la vez para el mismo bot.
+  telegram:
+    build:
+      context: ./backend
+      target: runtime
+    container_name: mesa_telegram
+    restart: unless-stopped
+    command: ["python", "-m", "app.telegram.poller"]
+    environment:
+      <<: *app-environment
+    depends_on:
+      db:
+        condition: service_healthy
+
   # Pruebas: solo se crea con `docker compose run --rm --build tests`.
-  # Usa una base aparte (<DB_NAME>_test) y recibe ÚNICAMENTE las variables necesarias,
-  # no el .env completo. DB_ROOT_PASSWORD se usa solo para crear la base _test y dar
-  # permisos al usuario de la app.
+  # Usa una base aparte (<DB_NAME>_test) y recibe ÚNICAMENTE las variables necesarias.
+  # DB_ROOT_PASSWORD se usa solo para crear la base _test y dar permisos al usuario de la app.
+  # Telegram siempre simulado: las pruebas nunca llaman a la red.
   tests:
     build:
       context: ./backend
@@ -53,6 +95,7 @@ services:
       DB_USER: ${DB_USER}
       DB_PASSWORD: ${DB_PASSWORD}
       DB_ROOT_PASSWORD: ${DB_ROOT_PASSWORD}
+      TELEGRAM_MODE: simulado
     depends_on:
       db:
         condition: service_healthy

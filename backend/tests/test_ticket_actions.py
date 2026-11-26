@@ -98,7 +98,7 @@ def test_administrador_no_puede_tomar(client, data, db, pending):
 
 
 @pytest.mark.parametrize("tg", ["SINCRONIZADO", "PENDIENTE", "FALLIDO"])
-def test_toma_aplica_el_case_de_telegram(client, data, db, pending, tg):
+def test_toma_aplica_el_case_de_telegram(client, data, db, pending, tg, no_sync):
     values = {"tg_sync_status": tg}
     if tg == "SINCRONIZADO":
         values |= {"tg_synced_version": 1, "tg_chat_id": -100, "tg_message_id": 7}
@@ -234,7 +234,7 @@ def test_resolver_sin_comentario_422(client, data, in_progress):
         assert response.status_code == 422
 
 
-def test_resolucion_aplica_el_case_de_telegram(client, data, db, in_progress):
+def test_resolucion_aplica_el_case_de_telegram(client, data, db, in_progress, no_sync):
     db.execute(update(Ticket).where(Ticket.id == in_progress).values(
         tg_sync_status="SINCRONIZADO", tg_synced_version=2, tg_chat_id=-100, tg_message_id=7))
     db.commit()

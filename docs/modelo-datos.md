@@ -571,7 +571,26 @@ El `UPDATE` y el `INSERT` van en la misma transacción. Si cualquiera falla, se 
 
 ### 5.4 Sincronización y reintento de Telegram
 
-La creación y la toma se confirman al guardar en la base, sin depender de Telegram. Después de confirmar, la misma petición intenta sincronizar con un timeout corto. El reintento manual del Administrador usa la misma rutina.
+**Modo de Telegram (`TELEGRAM_MODE`).** Es obligatorio y no tiene valor por defecto (en el reto, `alcance.md:119`: «el modo conectado no arranca si falta configuración requerida; un modo simulado debe identificarse expresamente»):
+
+| Valor | Comportamiento |
+| --- | --- |
+| `conectado` | Usa la Bot API real. Requiere `TELEGRAM_BOT_TOKEN`; si falta, la API y el servicio `telegram` no arrancan y explican qué agregar |
+| `simulado` | No se conecta a la red. Lo anuncian el log al arrancar y `/health` (`"telegram": "simulado"`) |
+| ausente o inválido | La API y el servicio `telegram` no arrancan, con un mensaje que explica los dos valores posibles |
+
+**Clientes.** La sincronización elige el cliente según el destino:
+
+- **`HttpTelegramClient`:** Telegram real (httpx). Solo en modo `conectado` y con destinos `is_simulated = 0`.
+- **`SimulatedTelegramClient`:** no toca la red. Registra lo que «enviaría» y devuelve `message_id` ficticios. Lo usan los destinos `is_simulated = 1` (Vertex Support) **también en modo conectado**, y todos los destinos en modo `simulado` (`alcance.md:93`: la configuración simulada no envía al chat real). Un ticket así queda `SINCRONIZADO` con id ficticio, y el detalle del panel lo marca con `telegram.simulated: true`.
+
+**Quién sincroniza.** La creación (panel e integración), la toma y la resolución se confirman al guardar en la base, sin depender de Telegram (`alcance.md:99`). Después del COMMIT, la API programa la sincronización con `BackgroundTasks`: la respuesta sale primero y el envío ocurre justo después, en el mismo proceso. Una creación repetida por idempotencia no vuelve a avisar. El reintento manual del Administrador ejecuta la misma rutina dentro de la petición. La toma desde Telegram la sincroniza el servicio `telegram` después de su COMMIT.
+
+**Servicio `telegram`.** Es un servicio aparte de Docker Compose (`python -m app.telegram.poller`) con **una sola réplica**: Telegram no admite dos `getUpdates` a la vez para el mismo bot.
+
+- Solo **recibe** callbacks del botón Tomar (`allowed_updates = ["callback_query"]`). No reintenta envíos ni recorre la cola (`alcance.md:101` no exige un proceso en segundo plano).
+- Cada update se procesa y **después** se avanza el offset. Tras un reinicio, Telegram vuelve a entregar los no confirmados y se procesan: un callback ya procesado es inofensivo porque la toma es idempotente.
+- En modo `simulado` no se conecta: espera sin hacer nada y lo anuncia en el log.
 
 **1. Reclamo.** Solo un proceso puede enviar a la vez:
 
@@ -579,18 +598,23 @@ La creación y la toma se confirman al guardar en la base, sin depender de Teleg
 UPDATE tickets
    SET tg_sync_status = 'ENVIANDO',
        tg_claim_token = :token_aleatorio,
-       tg_claim_expires_at = :ahora + INTERVAL 30 SECOND
- WHERE id = :id AND org_id = :org
+       tg_claim_expires_at = :ahora + INTERVAL 60 SECOND
+ WHERE id = :id
    AND (tg_sync_status IN ('PENDIENTE', 'FALLIDO')
         OR (tg_sync_status = 'ENVIANDO' AND tg_claim_expires_at < :ahora));
 ```
 
-Si no actualiza ninguna fila, otro proceso ya está enviando o el ticket ya está sincronizado, y la petición no envía nada. Si la API se cae a mitad del envío, el reclamo vence y el ticket no se queda trabado en `ENVIANDO`. El panel muestra un `ENVIANDO` vencido como «falta sincronizar».
+- Si no actualiza ninguna fila, otro proceso ya está enviando o el ticket ya está sincronizado, y no se envía nada.
+- El reclamo dura **60 s**, más que el tiempo máximo de una llamada a Telegram (5 s de conexión + 10 s de lectura). Así, dos procesos no envían a la vez salvo que uno quede colgado más de un minuto.
+- Si el proceso se cae a mitad del envío, el reclamo vence y el ticket no se queda trabado en `ENVIANDO`. El panel muestra un `ENVIANDO` vencido como «falta sincronizar».
 
-**2. Envío.** La app lee el ticket después del reclamo y recuerda su `state_version` (`v`). Con ese estado actual, y no con uno anterior, arma el mensaje: identificador, empresa cliente, título, prioridad, y el botón Tomar o «Tomado por …» o «Resuelta».
+**2. Envío.** Cada paso usa su propia transacción corta y **nunca** hay una transacción abierta durante la llamada de red. La app lee el ticket después del reclamo y recuerda su `state_version` (`v`). Con ese estado actual, y no con uno anterior, arma el mensaje en texto plano: identificador, empresa cliente, título, prioridad, y el botón Tomar o «Tomado por …» o «Resuelta». Nunca incluye descripción, notas ni comentario de resolución (`alcance.md:95`).
 
-- Si `tg_message_id` es `NULL`, o `tg_chat_id` no es el chat del destino actual, envía un mensaje nuevo con `sendMessage`.
-- Si no, edita el mensaje guardado con `editMessageText`. La respuesta «message is not modified» se trata como éxito.
+- Si `tg_message_id` es `NULL`, o `tg_chat_id` no es el chat del destino actual: mensaje nuevo con `sendMessage`.
+- Si no: se edita el mensaje guardado con `editMessageText`.
+  - «message is not modified» se trata como éxito.
+  - «message to edit not found» (el mensaje se borró): se envía uno nuevo y se guardan sus ids.
+- Si la organización no tiene destino: `FALLIDO` con «La organización no tiene un destino de Telegram configurado».
 
 **3. Cierre.** El resultado solo se guarda si el reclamo sigue siendo propio:
 
@@ -609,14 +633,24 @@ UPDATE tickets
  WHERE id = :id AND tg_claim_token = :token_aleatorio;
 ```
 
-Si el estado cambió durante el envío, por ejemplo porque alguien tomó el ticket mientras se publicaba el aviso, entonces `state_version > v` y el ticket queda `PENDIENTE` en lugar de `SINCRONIZADO`. La app puede repetir la sincronización una vez más de inmediato. Si el reclamo ya venció y otro proceso lo tomó, el `UPDATE` no afecta ninguna fila y el resultado se descarta.
+Si el estado cambió durante el envío, por ejemplo porque alguien tomó el ticket mientras se publicaba el aviso, entonces `state_version > v` y el ticket queda `PENDIENTE` en lugar de `SINCRONIZADO`. En ese caso la app repite la sincronización **una vez** de inmediato. Si el reclamo ya venció y otro proceso lo tomó, el `UPDATE` no afecta ninguna fila y el resultado se descarta.
 
-**4. Timeout incierto.** Si un `sendMessage` da timeout, no se sabe si el mensaje llegó. El ticket queda `FALLIDO` sin `tg_message_id`, y el reintento envía un mensaje nuevo. Puede haber un mensaje duplicado en el chat, pero nunca en la base. No se exige envío exactamente una vez.
+**`tg_last_error` sin token.** La URL de la Bot API lleva el token (`…/bot<TOKEN>/sendMessage`) y httpx la incluye en sus excepciones, así que nunca se guarda el texto de una excepción. El cliente convierte cada fallo en un error propio (red, timeout, respuesta de la API con su `description`, o 429 con `retry_after`). Antes de guardar se reemplaza el token y cualquier texto con forma de token por `bot<oculto>` y se recorta a 500 caracteres. Solo el Administrador ve este campo. Además:
+
+- un filtro en los handlers de log borra el token;
+- los logs de nivel INFO de httpx están silenciados, porque escriben la URL completa.
+
+**4. Timeout incierto.** Si un `sendMessage` da timeout, no se sabe si el mensaje llegó. El ticket queda `FALLIDO` sin `tg_message_id`, y el reintento envía un mensaje nuevo. Puede haber un mensaje duplicado en el chat, pero nunca en la base. No se exige envío exactamente una vez. Un error de conexión, en cambio, asegura que no se envió nada, así que su reintento no duplica. Ante un 429 de Telegram el ticket queda `FALLIDO` con «reintenta en N s», sin reintento automático.
 
 **5. Callback desde otro mensaje.** Puede llegar un callback desde un mensaje distinto al guardado: un duplicado por timeout o un botón antiguo. La toma se procesa igual, de forma idempotente. Al confirmarla, la app edita también el mensaje de ese callback (su `chat_id` y `message_id` vienen en el propio callback) para retirar el botón. Esa edición es de mejor esfuerzo y no se guarda en la base.
 
-**6. Reinicio.** `tg_sync_status`, `tg_last_error`, `tg_message_id` y las versiones están en la base. Después de reiniciar, el panel sigue sabiendo qué tickets faltan por sincronizar, y el reintento funciona igual.
+**6. Reintento manual.** `POST /tickets/{id}/telegram/reintentar`, solo para el Administrador (`alcance.md:46`). El orden es ámbito (404) → rol (403) → estado:
 
+- Ya sincronizado: `200` sin enviar.
+- Otro envío en curso con reclamo vigente: `409 sincronizacion_en_curso`.
+- En otro caso: se sincroniza dentro de la petición y responde `200` con el estado resultante, aunque Telegram vuelva a fallar.
+
+**7. Reinicio.** `tg_sync_status`, `tg_last_error`, `tg_message_id` y las versiones están en la base. Después de reiniciar, el panel sigue sabiendo qué tickets faltan por sincronizar, y el reintento funciona igual.
 ---
 
 ## 6. Migraciones de Alembic

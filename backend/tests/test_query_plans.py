@@ -145,7 +145,8 @@ def test_planes_de_las_consultas_principales(db, data):
         for row in rows:
             if row["table"] not in ("tickets", "ticket_events"):
                 assert row["type"] in ("eq_ref", "const"), (title, row)
-                assert row["key"] in ("PRIMARY", None), (title, row)
+                # El destino de Telegram se une por su clave única org_id.
+                assert row["key"] in ("PRIMARY", "uq_telegram_destinations_org", None), (title, row)
 
 
 @pytest.fixture

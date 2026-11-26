@@ -65,7 +65,7 @@ def _person(person_id: int | None, name: str | None) -> PersonOut | None:
 
 
 def create_from_panel(
-    db: Session, user: AuthenticatedUser, data: PanelTicketCreate
+    db: Session, user: AuthenticatedUser, data: PanelTicketCreate, *, simulated_mode: bool = False
 ) -> PanelTicketDetail:
     """ADMIN: empresa de su organización (otra o inexistente → 404, sin insertar nada)."""
 
@@ -85,7 +85,7 @@ def create_from_panel(
         )
 
     ticket_id = run_write(db, work)
-    return get_panel_detail(db, user, ticket_id)
+    return get_panel_detail(db, user, ticket_id, simulated_mode=simulated_mode)
 
 
 @dataclass(frozen=True)
@@ -295,7 +295,10 @@ def _detail_fields(ticket: Row, history: list[Row]) -> dict:
     }
 
 
-def get_panel_detail(db: Session, user: AuthenticatedUser, ticket_id: int) -> PanelTicketDetail:
+def get_panel_detail(
+    db: Session, user: AuthenticatedUser, ticket_id: int, *, simulated_mode: bool = False
+) -> PanelTicketDetail:
+    """simulated_mode: TELEGRAM_MODE=simulado (lo decide la ruta con los clientes en uso)."""
     found = repository.fetch_detail(db, user_scope(user), ticket_id)
     if found is None:
         raise not_found()  # inexistente o de otra organización: mismo 404
@@ -305,6 +308,7 @@ def get_panel_detail(db: Session, user: AuthenticatedUser, ticket_id: int) -> Pa
         synced=ticket.tg_sync_status == TG_SYNCED,
         # Solo ADMIN ve el detalle del error (podría incluir la URL con el token del bot).
         last_error=ticket.tg_last_error if user.role == ROLE_ADMIN else None,
+        simulated=simulated_mode or bool(ticket.dest_simulated),
     )
     return PanelTicketDetail(**_detail_fields(ticket, history), telegram=telegram)
 

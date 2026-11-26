@@ -7,6 +7,7 @@ from sqlalchemy import text
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
+from app.config import get_settings
 from app.db import get_db
 
 logger = logging.getLogger(__name__)
@@ -28,4 +29,5 @@ def health(db: Annotated[Session, Depends(get_db)]) -> JSONResponse:
                 "detail": "No se pudo conectar a la base de datos",
             },
         )
-    return JSONResponse(content={"status": "ok", "database": "ok"})
+    mode = (get_settings().telegram_mode or "").strip().lower()
+    return JSONResponse(content={"status": "ok", "database": "ok", "telegram": mode})

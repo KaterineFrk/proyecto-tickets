@@ -6,6 +6,8 @@ from app.config import get_settings
 from app.errors import install_error_handlers
 from app.middleware import install_middleware
 from app.routers import auth, health, integration_tickets, tickets
+from app.telegram.redact import install_log_redaction
+from app.telegram.settings import MODE_SIMULATED, bot_token, telegram_mode
 
 API_DESCRIPTION = """
 API de la mesa de atención: solicitudes de soporte desde el panel y desde integraciones.
@@ -43,6 +45,14 @@ def configure_logging() -> None:
 def create_app() -> FastAPI:
     settings = get_settings()
     configure_logging()
+    # alcance.md:119: el modo conectado no arranca sin su configuración (lanza
+    # TelegramConfigError con un mensaje claro) y el simulado se anuncia expresamente.
+    mode = telegram_mode(settings)
+    install_log_redaction(bot_token(settings))
+    if mode == MODE_SIMULATED:
+        logging.getLogger("app.telegram").warning(
+            "TELEGRAM_MODE=simulado: no se envía nada a Telegram (los avisos se simulan)."
+        )
     app = FastAPI(
         title="Mesa de atención con Telegram", version="0.1.0", description=API_DESCRIPTION
     )

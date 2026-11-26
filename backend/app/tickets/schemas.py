@@ -115,6 +115,8 @@ class TelegramOut(BaseModel):
 
 
 class TelegramDetailOut(TelegramOut):
+    # true si el destino es simulado (is_simulated) o TELEGRAM_MODE=simulado: no hubo envío real.
+    simulated: bool = False
     # Solo se completa para ADMIN: los errores de Telegram podrían contener la URL con el
     # token del bot. Para Agentes siempre es null; las integraciones no ven Telegram.
     last_error: str | None = None

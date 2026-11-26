@@ -44,6 +44,16 @@ class Settings(BaseSettings):
     # Espera máxima por un bloqueo de fila en MariaDB (por sesión). Al vencer: 503.
     db_lock_wait_timeout_seconds: int = Field(default=5, gt=0, le=60)
 
+    # Telegram. TELEGRAM_MODE es obligatorio al arrancar la API y el poller ("conectado" o
+    # "simulado"); se valida en app/telegram/settings.py con un mensaje claro. Aquí es
+    # opcional para que Alembic y la semilla no dependan de Telegram.
+    telegram_mode: str | None = None
+    telegram_bot_token: SecretStr | None = None  # nunca se imprime ni se registra
+    telegram_connect_timeout_seconds: float = Field(default=5, gt=0)
+    telegram_read_timeout_seconds: float = Field(default=10, gt=0)
+    telegram_claim_seconds: int = Field(default=60, gt=0)  # > timeouts de red totales
+    telegram_poll_timeout_seconds: int = Field(default=25, gt=0, le=50)
+
 
 @lru_cache
 def get_settings() -> Settings:

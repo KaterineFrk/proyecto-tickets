@@ -74,8 +74,9 @@ def test_tg_last_error_solo_para_admin(client, data, db):
     listed = client.get("/tickets", headers=session_headers(client, data.admin))
 
     assert admin.json()["telegram"] == {"status": "FALLIDO", "synced": False,
-                                        "last_error": TELEGRAM_ERROR}
-    assert agent.json()["telegram"] == {"status": "FALLIDO", "synced": False, "last_error": None}
+                                        "last_error": TELEGRAM_ERROR, "simulated": False}
+    assert agent.json()["telegram"] == {"status": "FALLIDO", "synced": False, "last_error": None,
+                                        "simulated": False}
     assert "SECRETO" not in agent.text
     assert "SECRETO" not in listed.text  # la lista nunca incluye el error
 

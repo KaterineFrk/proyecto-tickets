@@ -37,7 +37,8 @@ def test_admin_crea_solicitud_pendiente_sin_responsable(client, data, db):
         "type": "USUARIO",
         "creator": {"kind": "USUARIO", "id": data.admin.id, "name": data.admin.full_name},
     }
-    assert body["telegram"] == {"status": "PENDIENTE", "synced": False, "last_error": None}
+    assert body["telegram"] == {"status": "PENDIENTE", "synced": False, "last_error": None,
+                                "simulated": False}
     assert [e["type"] for e in body["history"]] == ["CREACION"]
     assert body["created_at"].endswith("Z")
     assert count(db, Ticket) == 1 and count(db, TicketEvent) == 1

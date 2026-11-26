@@ -22,6 +22,7 @@ from sqlalchemy.orm import Session, aliased
 
 from app.models import (
     ClientCompany,
+    TelegramDestination,
     IdempotencyKey,
     IntegrationCredential,
     Ticket,
@@ -181,11 +182,13 @@ def detail_statement(scope: TicketScope, ticket_id: int) -> Select:
             Creator.full_name.label("creator_user_name"),
             CreatorCredential.id.label("creator_credential_id"),
             CreatorCredential.name.label("creator_credential_name"),
+            TelegramDestination.is_simulated.label("dest_simulated"),
         )
         .join(ClientCompany, ClientCompany.id == Ticket.client_company_id)
         .outerjoin(Assignee, Assignee.id == Ticket.assignee_id)
         .outerjoin(Creator, Creator.id == Ticket.created_by_user_id)
         .outerjoin(CreatorCredential, CreatorCredential.id == Ticket.created_by_credential_id)
+        .outerjoin(TelegramDestination, TelegramDestination.org_id == Ticket.org_id)
         .where(Ticket.id == ticket_id, *_scope_conditions(scope))
     )
 

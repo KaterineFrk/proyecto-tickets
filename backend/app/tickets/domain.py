@@ -15,6 +15,7 @@ CONFLICT_TAKEN = "ya_tomada"
 CONFLICT_RESOLVED = "ya_resuelta"
 CONFLICT_NO_NOTES = "no_admite_notas"
 CONFLICT_DIFFERENT_RESOLUTION = "resolucion_distinta"
+CONFLICT_SYNC_IN_PROGRESS = "sincronizacion_en_curso"
 
 
 @dataclass(frozen=True)

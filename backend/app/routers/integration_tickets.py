@@ -7,13 +7,14 @@
 
 from typing import Annotated
 
-from fastapi import APIRouter, Depends, Header, Path, Query, Response, status
+from fastapi import APIRouter, BackgroundTasks, Depends, Header, Path, Query, Response, status
 from sqlalchemy.orm import Session
 
 from app.auth.dependencies import RateLimitedIntegration
 from app.db import get_db
 from app.errors import error_responses
 from app.models.ticket import REQUEST_KEY_PATTERN
+from app.telegram.dependencies import Scheduler
 from app.tickets import service
 from app.tickets.pagination import MAX_CURSOR_LENGTH
 from app.tickets.schemas import (
@@ -50,6 +51,8 @@ def create_ticket(
     response: Response,
     principal: RateLimitedIntegration,
     db: DbSession,
+    background: BackgroundTasks,
+    schedule_sync: Scheduler,
     idempotency_key: Annotated[
         str,
         Header(
@@ -63,8 +66,11 @@ def create_ticket(
     result = service.create_from_integration(db, principal, idempotency_key, payload)
     response.headers["Location"] = f"/integracion/tickets/{result.detail.id}"
     if result.replayed:
+        # Repetición: sin otro ticket, evento ni aviso pendiente (alcance.md:77).
         response.status_code = status.HTTP_200_OK
         response.headers["Idempotent-Replayed"] = "true"
+    else:
+        schedule_sync(background, result.detail.id)  # aviso tras el COMMIT
     return result.detail
 
 

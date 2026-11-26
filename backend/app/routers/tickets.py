@@ -13,7 +13,7 @@ antes que 404 (FastAPI lo valida antes del servicio); tampoco revela ningún dat
 from collections.abc import Callable
 from typing import Annotated, Literal, TypeVar
 
-from fastapi import APIRouter, Depends, Path, Query, Response, status
+from fastapi import APIRouter, BackgroundTasks, Depends, Path, Query, Response, status
 from sqlalchemy.orm import Session
 
 from app.auth.dependencies import ActionPrincipal, CurrentUser, require_role
@@ -21,6 +21,9 @@ from app.auth.service import AuthenticatedUser, IntegrationPrincipal
 from app.db import get_db
 from app.errors import ApiError, conflict, error_responses, forbidden, not_found
 from app.models.auth import ROLE_ADMIN, ROLE_AGENT
+from app.telegram.dependencies import Clients, Scheduler
+from app.telegram.retry import retry_telegram_sync
+from app.telegram.settings import MODE_SIMULATED
 from app.tickets import actions, service
 from app.tickets.domain import ActionForbidden, Actor, TicketConflict, TicketNotFound
 from app.tickets.pagination import MAX_CURSOR_LENGTH
@@ -34,6 +37,10 @@ from app.tickets.schemas import (
 )
 
 T = TypeVar("T")
+
+
+def _simulated(clients) -> bool:
+    return clients.mode == MODE_SIMULATED
 
 router = APIRouter(prefix="/tickets", tags=["solicitudes (panel)"])
 
@@ -53,7 +60,8 @@ Cursor = Annotated[
     description=(
         "Crea una solicitud Pendiente, sin responsable, con origen USUARIO. La empresa "
         "cliente debe ser de la organización del Administrador: inexistente o de otra "
-        "organización responde 404. Un Agente recibe 403. Devuelve `Location`."
+        "organización responde 404. Un Agente recibe 403. Devuelve `Location`. El aviso de "
+        "Telegram se envía después de responder: la creación no depende de Telegram."
     ),
     responses=error_responses(401, 403, 404, 413, 422, 503),
 )
@@ -62,8 +70,12 @@ def create_ticket(
     response: Response,
     user: Annotated[AuthenticatedUser, Depends(require_role(ROLE_ADMIN))],
     db: DbSession,
+    background: BackgroundTasks,
+    schedule_sync: Scheduler,
+    clients: Clients,
 ) -> PanelTicketDetail:
-    detail = service.create_from_panel(db, user, payload)
+    detail = service.create_from_panel(db, user, payload, simulated_mode=_simulated(clients))
+    schedule_sync(background, detail.id)  # después del COMMIT y de responder
     response.headers["Location"] = f"/tickets/{detail.id}"
     return detail
 
@@ -124,8 +136,9 @@ def get_ticket(
     ticket_id: Annotated[int, Path(gt=0, le=MAX_ID)],
     user: CurrentUser,
     db: DbSession,
+    clients: Clients,
 ) -> PanelTicketDetail:
-    return service.get_panel_detail(db, user, ticket_id)
+    return service.get_panel_detail(db, user, ticket_id, simulated_mode=_simulated(clients))
 
 
 # ------------------------------------------------------- acciones: tomar, notas, resolver
@@ -177,13 +190,21 @@ def _user_or_deny(db: Session, principal: AuthenticatedUser | IntegrationPrincip
     responses=error_responses(401, 403, 404, 409, 429, 503),
 )
 def take_ticket(
-    ticket_id: TicketId, principal: ActionPrincipal, response: Response, db: DbSession
+    ticket_id: TicketId,
+    principal: ActionPrincipal,
+    response: Response,
+    db: DbSession,
+    background: BackgroundTasks,
+    schedule_sync: Scheduler,
+    clients: Clients,
 ) -> PanelTicketDetail:
     user = _user_or_deny(db, principal, ticket_id)
     result = _run(lambda: actions.take_ticket(db, Actor.from_user(user), ticket_id))
     if result.outcome == "YA_ERA_TUYA":
         response.headers["Idempotent-Replayed"] = "true"
-    return service.get_panel_detail(db, user, ticket_id)
+    else:
+        schedule_sync(background, ticket_id)  # "Tomado por …" y sin botón
+    return service.get_panel_detail(db, user, ticket_id, simulated_mode=_simulated(clients))
 
 
 @router.post(
@@ -198,11 +219,15 @@ def take_ticket(
     responses=error_responses(401, 403, 404, 409, 413, 422, 429, 503),
 )
 def add_note(
-    ticket_id: TicketId, payload: NoteCreate, principal: ActionPrincipal, db: DbSession
+    ticket_id: TicketId,
+    payload: NoteCreate,
+    principal: ActionPrincipal,
+    db: DbSession,
+    clients: Clients,
 ) -> PanelTicketDetail:
     user = _user_or_deny(db, principal, ticket_id)
     _run(lambda: actions.add_note(db, Actor.from_user(user), ticket_id, payload.body))
-    return service.get_panel_detail(db, user, ticket_id)
+    return service.get_panel_detail(db, user, ticket_id, simulated_mode=_simulated(clients))
 
 
 @router.post(
@@ -222,10 +247,37 @@ def resolve_ticket(
     principal: ActionPrincipal,
     response: Response,
     db: DbSession,
+    background: BackgroundTasks,
+    schedule_sync: Scheduler,
+    clients: Clients,
 ) -> PanelTicketDetail:
     user = _user_or_deny(db, principal, ticket_id)
     result = _run(lambda: actions.resolve_ticket(db, Actor.from_user(user), ticket_id,
                                                  payload.comment))
     if result.outcome == "YA_RESUELTA_IGUAL":
         response.headers["Idempotent-Replayed"] = "true"
-    return service.get_panel_detail(db, user, ticket_id)
+    else:
+        schedule_sync(background, ticket_id)  # "Resuelta" y sin botón
+    return service.get_panel_detail(db, user, ticket_id, simulated_mode=_simulated(clients))
+
+
+@router.post(
+    "/{ticket_id}/telegram/reintentar",
+    response_model=PanelTicketDetail,
+    summary="Reintentar la sincronización con Telegram (Administrador)",
+    description=(
+        "Refleja en Telegram el estado ACTUAL de la solicitud. Se ejecuta dentro de la "
+        "petición y responde 200 con `telegram` (status, synced, simulated, last_error) "
+        "aunque Telegram vuelva a fallar. Si ya está sincronizada: 200 sin enviar nada. "
+        "Agente: 403. Otro Administrador enviando en este momento: 409 "
+        "`sincronizacion_en_curso`. Credencial de integración válida: 404 fuera de su "
+        "ámbito, 403 si es suya."
+    ),
+    responses=error_responses(401, 403, 404, 409, 429, 503),
+)
+def retry_telegram(
+    ticket_id: TicketId, principal: ActionPrincipal, db: DbSession, clients: Clients
+) -> PanelTicketDetail:
+    user = _user_or_deny(db, principal, ticket_id)
+    _run(lambda: retry_telegram_sync(db, Actor.from_user(user), ticket_id, clients))
+    return service.get_panel_detail(db, user, ticket_id, simulated_mode=_simulated(clients))

@@ -185,3 +185,22 @@ def test_poller_conectado_borra_el_webhook_antes_de_consultar(data, db, tg):
     real.get_updates = once
     run(clients, stop)
     assert real.sent("deleteWebhook") and real.offsets == [None]
+
+
+def test_orden_del_reintento_incluye_409(client, data, db, tg, telegram):
+    """alcance.md:115 con el 409 propio del reintento: 401 → 404 → 403 → 409."""
+    ticket_id = failed_ticket(db, data)
+    db.execute(update(Ticket).where(Ticket.id == ticket_id).values(
+        tg_sync_status="ENVIANDO", tg_claim_token="c" * 32,
+        tg_claim_expires_at=utc_now() + timedelta(seconds=60)))
+    db.commit()
+
+    assert client.post(url(ticket_id)).status_code == 401
+    other_org = client.post(url(ticket_id), headers=session_headers(client, data.admin_b))
+    assert (other_org.status_code, other_org.json()) == (404, NOT_FOUND)  # 404 antes que 409
+    agent = client.post(url(ticket_id), headers=session_headers(client, data.agent))
+    assert agent.status_code == 403  # 403 antes que 409
+    admin = client.post(url(ticket_id), headers=session_headers(client, data.admin))
+    assert admin.status_code == 409
+    assert admin.json()["error"]["code"] == "sincronizacion_en_curso"
+    assert telegram.real.calls == []

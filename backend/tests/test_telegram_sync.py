@@ -275,3 +275,62 @@ def test_reclamo_vencido_se_retoma_y_cierre_con_token_viejo_se_ignora(data, db, 
 
     t = row(db, ticket_id)
     assert t.tg_sync_status == "ENVIANDO" and t.tg_claim_token == "b" * 32  # no se pisó
+
+
+# ----------------------------------------------- Telegram caído nunca rompe la operación
+
+
+def test_integracion_con_telegram_caido_crea_igual(client, data, db, tg, telegram):
+    telegram.real.fail_next("sendMessage", TelegramError("red", "x"))
+    body = {"title": "ERP", "description": "D", "priority": "ALTA"}
+
+    created = client.post("/integracion/tickets", json=body, headers=integration_headers(data.cred, "k-caida"))
+
+    assert created.status_code == 201
+    assert row(db, created.json()["id"]).tg_sync_status == "FALLIDO"
+    calls = len(telegram.real.calls)
+    again = client.post("/integracion/tickets", json=body, headers=integration_headers(data.cred, "k-caida"))
+    assert again.status_code == 200 and again.json()["id"] == created.json()["id"]
+    assert len(telegram.real.calls) == calls  # la repetición no genera otro aviso
+
+
+def test_tomar_y_resolver_con_telegram_caido_quedan_guardados(client, data, db, tg, telegram):
+    """HU-06:104 y HU-07:125: si la edición falla, la acción vale y queda para el reintento."""
+    ticket_id = create_panel(client, data)
+    agent = session_headers(client, data.agent)
+
+    telegram.real.fail_next("editMessageText", TelegramError("red", "x"))
+    taken = client.post(f"/tickets/{ticket_id}/tomar", headers=agent)
+    assert taken.status_code == 200 and taken.json()["status"] == "EN_ATENCION"
+    assert row(db, ticket_id).tg_sync_status == "FALLIDO"
+
+    telegram.real.fail_next("editMessageText", TelegramError("timeout", "x"))
+    done = client.post(f"/tickets/{ticket_id}/resolver", headers=agent, json={"comment": "Listo."})
+    assert done.status_code == 200 and done.json()["status"] == "RESUELTA"
+    t = row(db, ticket_id)
+    assert (t.status, t.tg_sync_status) == ("RESUELTA", "FALLIDO")
+
+    retried = client.post(f"/tickets/{ticket_id}/telegram/reintentar",
+                          headers=session_headers(client, data.admin))
+    assert retried.json()["telegram"]["status"] == "SINCRONIZADO"
+    last = telegram.real.sent("editMessageText")[-1]
+    assert last["text"].endswith("Estado: Resuelta") and last["buttons"] == []
+
+
+def test_error_inesperado_en_el_envio_no_afecta_la_respuesta(client, data, db, tg, telegram, monkeypatch):
+    """Un error propio (no de Telegram) durante el envío: la creación responde 201 y el ticket
+    queda FALLIDO para el reintento, sin quedarse colgado en ENVIANDO."""
+    def boom(*args, **kwargs):
+        raise RuntimeError("fallo interno con datos que no deben salir")
+
+    monkeypatch.setattr(telegram.real, "send_message", boom)
+    response = client.post("/tickets", json={**PANEL, "client_company_id": data.company_a},
+                           headers=session_headers(client, data.admin))
+
+    assert response.status_code == 201
+    t = row(db, response.json()["id"])
+    assert t.tg_sync_status == "FALLIDO" and t.tg_claim_token is None
+    assert t.tg_last_error == "Error inesperado al sincronizar con Telegram."
+    monkeypatch.undo()
+    retried = client.post(f"/tickets/{t.id}/telegram/reintentar", headers=session_headers(client, data.admin))
+    assert retried.json()["telegram"]["status"] == "SINCRONIZADO"

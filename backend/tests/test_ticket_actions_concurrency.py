@@ -191,3 +191,44 @@ def test_nota_y_resolucion_simultaneas_nunca_dejan_nota_despues_de_resolver(clie
             TicketEvent.ticket_id == ticket_id).order_by(TicketEvent.created_at, TicketEvent.id)))
         assert history[-1] == "RESOLUCION"
         assert history.count("NOTA") == (1 if note.status_code == 201 else 0)
+
+
+def test_resolver_a_la_vez_con_el_mismo_comentario(client, data, db):
+    """HU-07:123 con peticiones simultáneas: una sola resolución, las demás la repiten."""
+    ticket_id = make_ticket(db, org=data.org_a, company=data.company_a,
+                            creator_user=data.admin.id, assignee=data.agent.id)
+    headers = session_headers(client, data.agent)
+
+    responses = in_parallel([
+        (lambda: client.post(f"/tickets/{ticket_id}/resolver", headers=headers,
+                             json={"comment": "  Cambié el cable.  "}))
+        for _ in range(5)
+    ])
+
+    assert [r.status_code for r in responses] == [200] * 5
+    assert sum(r.headers.get("Idempotent-Replayed") == "true" for r in responses) == 4
+    assert {r.json()["resolution_comment"] for r in responses} == {"Cambié el cable."}
+    assert count_events(db, ticket_id, EVENT_RESOLVED) == 1
+
+
+def test_resolver_a_la_vez_con_comentarios_distintos(client, data, db):
+    """Una gana; las demás reciben 409 resolucion_distinta y se conserva la ganadora."""
+    ticket_id = make_ticket(db, org=data.org_a, company=data.company_a,
+                            creator_user=data.admin.id, assignee=data.agent.id)
+    headers = session_headers(client, data.agent)
+
+    responses = in_parallel([
+        (lambda i=i: client.post(f"/tickets/{ticket_id}/resolver", headers=headers,
+                                 json={"comment": f"Versión {i}"}))
+        for i in range(5)
+    ])
+
+    winners = [r for r in responses if r.status_code == 200]
+    losers = [r for r in responses if r.status_code == 409]
+    assert len(winners) == 1 and len(losers) == 4
+    assert {r.json()["error"]["code"] for r in losers} == {"resolucion_distinta"}
+    kept = winners[0].json()["resolution_comment"]
+    db.rollback()
+    stored = db.scalar(text("SELECT resolution_comment FROM tickets WHERE id = :id"), {"id": ticket_id})
+    assert stored == kept
+    assert count_events(db, ticket_id, EVENT_RESOLVED) == 1

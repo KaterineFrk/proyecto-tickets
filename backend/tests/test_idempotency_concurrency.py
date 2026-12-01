@@ -117,3 +117,22 @@ def test_muchas_peticiones_simultaneas_crean_una_sola_solicitud(client, data, db
     assert statuses == [200] * (workers - 1) + [201]
     assert len({r.json()["id"] for r in responses}) == 1
     assert counts(db) == (1, 1, 1)
+
+
+def test_misma_clave_con_dos_credenciales_a_la_vez_crea_dos(client, data, db):
+    """La deduplicación es por credencial: la misma clave en paralelo con dos credenciales
+    distintas crea dos solicitudes, cada una visible solo para la suya (HU-03:54)."""
+    barrier = threading.Barrier(2)
+
+    def post(credential):
+        barrier.wait()
+        return client.post(URL, json=PAYLOAD, headers=integration_headers(credential, KEY))
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        first, second = pool.map(post, [data.cred, data.cred_a2])
+
+    assert (first.status_code, second.status_code) == (201, 201)
+    assert first.json()["id"] != second.json()["id"]
+    assert counts(db) == (2, 2, 2)
+    own = client.get(f"{URL}/{second.json()['id']}", headers=integration_headers(data.cred))
+    assert own.status_code == 404

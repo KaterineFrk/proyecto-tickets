@@ -1,0 +1,6 @@
+{
+  "//": "Código de la aplicación: sin tipos de Node (no existen en el navegador).",
+  "extends": "./tsconfig.base.json",
+  "compilerOptions": { "types": ["vite/client"] },
+  "include": ["src"]
+}

@@ -5,7 +5,7 @@ from fastapi import FastAPI
 from app.config import get_settings
 from app.errors import install_error_handlers
 from app.middleware import install_middleware
-from app.routers import auth, health, integration_tickets, tickets
+from app.routers import auth, companies, health, integration_tickets, tickets
 from app.telegram.redact import install_log_redaction
 from app.telegram.settings import MODE_SIMULATED, bot_token, telegram_mode
 
@@ -62,6 +62,7 @@ def create_app() -> FastAPI:
     )
     app.include_router(health.router)
     app.include_router(auth.router)
+    app.include_router(companies.router)
     app.include_router(tickets.router)
     app.include_router(integration_tickets.router)
     return app

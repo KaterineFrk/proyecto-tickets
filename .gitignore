@@ -221,3 +221,10 @@ __marimo__/
 
 # Node / Frontend
 node_modules/
+
+# Excepcion: codigo del frontend (la plantilla de Python ignora lib/)
+!frontend/src/lib/
+
+# Frontend: build y cobertura
+frontend/dist/
+frontend/coverage/

@@ -1,0 +1,6 @@
+{
+  "//": "Configuración de Vite (corre en Node).",
+  "extends": "./tsconfig.base.json",
+  "compilerOptions": { "lib": ["ES2023"], "types": ["node"] },
+  "include": ["vite.config.ts"]
+}

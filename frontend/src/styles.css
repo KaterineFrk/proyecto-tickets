@@ -1,0 +1,143 @@
+/* Estilos mínimos, sin librerías. Sin desplazamiento horizontal en móvil (alcance.md:123). */
+:root {
+  --bg: #f6f7f9;
+  --surface: #ffffff;
+  --text: #1d2330;
+  --muted: #5b6475;
+  --border: #d9dde5;
+  --accent: #1f5fbf;
+  --danger: #b42318;
+  --ok: #157f3c;
+  --warn: #9a5b00;
+  font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  color: var(--text);
+  background: var(--bg);
+  line-height: 1.45;
+}
+
+* { box-sizing: border-box; }
+body { margin: 0; overflow-wrap: anywhere; }
+h1 { font-size: 1.4rem; margin: 0.5rem 0; }
+h2 { font-size: 1.1rem; margin: 1.25rem 0 0.5rem; }
+a { color: var(--accent); }
+
+button {
+  font: inherit;
+  padding: 0.45rem 0.9rem;
+  border: 1px solid var(--accent);
+  border-radius: 6px;
+  background: var(--accent);
+  color: #fff;
+  cursor: pointer;
+}
+button:disabled { opacity: 0.6; cursor: progress; }
+button.secondary, .button-link {
+  display: inline-block; padding: 0.45rem 0.9rem; border-radius: 6px;
+  background: var(--accent); color: #fff; text-decoration: none; border: 1px solid var(--accent);
+}
+.spaced { margin-top: 0.75rem; }
+.nowrap { white-space: nowrap; }
+button:focus-visible, a:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-visible {
+  outline: 3px solid #f5b400;
+  outline-offset: 2px;
+}
+
+input, textarea, select {
+  font: inherit;
+  width: 100%;
+  padding: 0.45rem 0.6rem;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--surface);
+}
+label { display: block; margin: 0.75rem 0 0.25rem; font-weight: 600; }
+form button[type="submit"] { margin-top: 1rem; }
+
+.app-header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.5rem 1rem;
+  padding: 0.6rem 1rem;
+  background: var(--surface);
+  border-bottom: 1px solid var(--border);
+}
+.brand { font-weight: 700; text-decoration: none; margin-right: auto; }
+.who { display: flex; flex-direction: column; font-size: 0.9rem; }
+.who-name { font-weight: 600; }
+
+.page { max-width: 1100px; margin: 0 auto; padding: 1rem; }
+.page.narrow { max-width: 420px; }
+.muted { color: var(--muted); }
+.error { color: var(--danger); }
+.notice { background: #fff6e0; border: 1px solid #f0d58a; padding: 0.5rem 0.75rem; border-radius: 6px; }
+.error-box { border: 1px solid #f1b5ae; background: #fdecea; padding: 0.75rem; border-radius: 6px; }
+.error-box p { margin: 0 0 0.5rem; color: var(--danger); }
+.empty { padding: 1.5rem; text-align: center; color: var(--muted); background: var(--surface); border-radius: 6px; }
+.user-text { white-space: pre-wrap; }
+.sr-only {
+  position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px;
+  overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; border: 0;
+}
+
+.toolbar-actions { display: flex; flex-wrap: wrap; gap: 0.5rem; }
+.toolbar { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 0.5rem; }
+
+.tabs { display: flex; flex-wrap: wrap; gap: 0.4rem; margin: 0.75rem 0; }
+.tab[aria-pressed="true"] { background: var(--accent); color: #fff; }
+
+.badge { white-space: nowrap; display: inline-block; padding: 0.1rem 0.5rem; border-radius: 999px; font-size: 0.85rem; border: 1px solid var(--border); background: var(--surface); }
+.priority-alta { border-color: var(--danger); color: var(--danger); }
+.priority-baja { color: var(--muted); }
+.status-pendiente { color: var(--warn); border-color: var(--warn); }
+.status-en_atencion { color: var(--accent); border-color: var(--accent); }
+.status-resuelta { color: var(--ok); border-color: var(--ok); }
+.tg-ok { color: var(--ok); }
+.tg-pending { color: var(--warn); }
+.tg-error { color: var(--danger); }
+
+.tickets { width: 100%; border-collapse: collapse; background: var(--surface); margin-bottom: 1rem; }
+.tickets th, .tickets td { text-align: left; padding: 0.5rem; border-bottom: 1px solid var(--border); vertical-align: top; }
+.tickets th { font-size: 0.85rem; color: var(--muted); white-space: nowrap; }
+.tickets .title-cell { min-width: 12rem; }
+
+.success { background: #e7f6ec; border: 1px solid #9fd5b0; color: var(--ok); padding: 0.5rem 0.75rem; border-radius: 6px; }
+.error-box-inline { background: #fdecea; border: 1px solid #f1b5ae; color: var(--danger); padding: 0.5rem 0.75rem; border-radius: 6px; }
+.actions { margin: 0.75rem 0; }
+.action-form, .ticket-form { background: var(--surface); padding: 1rem; border-radius: 6px; }
+.ticket-form { max-width: 720px; }
+.field-foot { display: flex; justify-content: space-between; gap: 1rem; font-size: 0.85rem; margin-top: 0.2rem; }
+.field-error { color: var(--danger); }
+.counter { color: var(--muted); white-space: nowrap; }
+.counter.over { color: var(--danger); font-weight: 600; }
+textarea { resize: vertical; }
+[aria-invalid="true"] { border-color: var(--danger); }
+
+.fields { display: grid; grid-template-columns: max-content 1fr; gap: 0.35rem 1rem; background: var(--surface); padding: 1rem; border-radius: 6px; }
+.fields dt { font-weight: 600; color: var(--muted); }
+.fields dd { margin: 0; }
+
+.telegram { background: var(--surface); padding: 0.75rem 1rem; border-radius: 6px; }
+.telegram p { margin: 0.25rem 0; }
+
+.history { list-style: none; padding: 0; margin: 0; }
+.history li { background: var(--surface); padding: 0.6rem 1rem; border-left: 3px solid var(--border); margin-bottom: 0.5rem; }
+.history li p { margin: 0.35rem 0 0; }
+
+/* Escritorio: ancho mínimo para que la tabla no parta palabras ni números. */
+@media (min-width: 721px) {
+  .tickets { min-width: 720px; }
+}
+
+/* Móvil: la tabla se convierte en tarjetas y los campos en una sola columna. */
+@media (max-width: 720px) {
+  .tickets thead { display: none; }
+  .tickets, .tickets tbody, .tickets tr, .tickets td { display: block; width: 100%; }
+  .tickets tr { border: 1px solid var(--border); border-radius: 6px; margin-bottom: 0.75rem; padding: 0.25rem 0; }
+  .tickets td { border: 0; padding: 0.25rem 0.75rem; }
+  .tickets .title-cell { min-width: 0; }
+  .tickets td::before { content: attr(data-label) ": "; font-weight: 600; color: var(--muted); }
+  .tickets td.title-cell::before { content: ""; }
+  .fields { grid-template-columns: 1fr; }
+  .fields dd { margin-bottom: 0.5rem; }
+}
